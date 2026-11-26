@@ -1,7 +1,7 @@
 use reqwest::header::{COOKIE, REFERER, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tauri::State;
+use tauri::{AppHandle, State};
 
 use crate::account::qr::QrLoginPoll;
 use crate::account::{
@@ -50,6 +50,9 @@ pub struct AccountProfile {
     pub username: Option<String>,
     pub has_cookie: bool,
     pub status: AccountStatus,
+    /// 平台提供的账号等级。缺失或当前平台不支持时为 `None`，
+    /// 不能与等级 0 混为一谈。
+    pub level: Option<u32>,
 }
 
 /// 应用在本地所能判断出的 Cookie 会话状态。没有低成本有效性检查的平台，
@@ -81,6 +84,7 @@ pub fn account_get_cookie(
 
 #[tauri::command]
 pub fn account_set_cookie(
+    app: AppHandle,
     state: State<'_, AppState>,
     site_id: SiteId,
     cookie: String,
@@ -91,22 +95,34 @@ pub fn account_set_cookie(
     if site_id == SiteId::Douyin {
         douyin_qr::cancel_all()?;
     }
-    crate::account::set_cookie(&conn, &site_id, &cookie)
+    crate::account::set_cookie(&conn, &site_id, &cookie)?;
+    if site_id == SiteId::Douyu {
+        state.douyu_checkin.account_changed(&conn, &app, true);
+    }
+    Ok(())
 }
 
 #[tauri::command]
-pub fn account_clear_cookie(state: State<'_, AppState>, site_id: SiteId) -> AppResult<()> {
+pub fn account_clear_cookie(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    site_id: SiteId,
+) -> AppResult<()> {
     let conn = state.db.lock().map_err(|e| {
         crate::error::AppError::new("db_lock_error", format!("account_clear_cookie: {e}"))
     })?;
     if site_id == SiteId::Douyin {
         douyin_qr::cancel_all()?;
     }
-    crate::account::clear_cookie(&conn, &site_id)
+    crate::account::clear_cookie(&conn, &site_id)?;
+    if site_id == SiteId::Douyu {
+        state.douyu_checkin.account_changed(&conn, &app, false);
+    }
+    Ok(())
 }
 
 /// 读取已保存账号的安全展示摘要，同时不把其 Cookie 暴露给 webview。
-/// Bilibili、抖音请求第一方当前账号接口验证会话并获取显示名；
+/// Bilibili、抖音、斗鱼请求第一方当前账号接口验证会话并获取显示名或等级；
 /// 其他平台的显示名来自 Cookie，登录态由各自的探针确认。
 #[tauri::command(async)]
 pub async fn account_get_profile(
@@ -127,36 +143,50 @@ pub async fn account_get_profile(
 
     let has_cookie = !cookie.trim().is_empty();
     let cookie_username = crate::account::display_name_from_cookie(&site_id, &cookie);
-    let (username, status) = match site_id {
+    let (username, status, level) = match site_id {
         SiteId::Bilibili if has_cookie => {
             match bilibili_profile_lookup(&cookie, &route).await {
                 // 平台确认登录：显示名可能缺失，但状态是确定的 Valid。
                 BilibiliProfileLookup::Valid(username) => {
-                    (username.or(cookie_username), AccountStatus::Valid)
+                    (username.or(cookie_username), AccountStatus::Valid, None)
                 }
                 // 只有平台明确说未登录才降为 Expired；前端据此清理 Cookie。
-                BilibiliProfileLookup::Rejected => (None, AccountStatus::Expired),
+                BilibiliProfileLookup::Rejected => (None, AccountStatus::Expired, None),
                 // 网络或验证挑战导致的失败不应遮蔽部分浏览器导出中
                 // 存在的可选字段 DedeUserName，也不应升级成“已登录”的确定事实。
-                BilibiliProfileLookup::Unavailable => (cookie_username, AccountStatus::Unknown),
+                BilibiliProfileLookup::Unavailable => {
+                    (cookie_username, AccountStatus::Unknown, None)
+                }
             }
         }
         SiteId::Douyin if has_cookie => match douyin_profile::lookup(&cookie, &route).await {
             douyin_profile::ProfileLookup::Valid(username) => {
-                (username.or(cookie_username), AccountStatus::Valid)
+                (username.or(cookie_username), AccountStatus::Valid, None)
             }
-            douyin_profile::ProfileLookup::Rejected => (None, AccountStatus::Expired),
-            douyin_profile::ProfileLookup::Unavailable => (cookie_username, AccountStatus::Unknown),
+            douyin_profile::ProfileLookup::Rejected => (None, AccountStatus::Expired, None),
+            douyin_profile::ProfileLookup::Unavailable => {
+                (cookie_username, AccountStatus::Unknown, None)
+            }
         },
         // 斗鱼的显示名来自 Cookie 自身而不是某次查询，因此探针失败时它仍然可用；
-        // 只有平台明确拒绝该会话才报告已失效。
+        // 优先用账号资料接口同时确认会话和读取等级；只有资料接口无法给出
+        // 明确成功结论时才回退到关注列表探针。资料明确有效时不能被风控中
+        // 的旧探针覆盖成失效并触发自动退出登录。
         SiteId::Douyu if has_cookie => {
-            let status = match crate::sites::douyu::cookie_session_status(&cookie, &route).await {
-                Some(true) => AccountStatus::Valid,
-                Some(false) => AccountStatus::Expired,
-                None => AccountStatus::Unknown,
-            };
-            (cookie_username, status)
+            match crate::sites::douyu::lookup_account_profile(&cookie, &route).await {
+                crate::sites::douyu::AccountProfileLookup::Valid(level) => {
+                    (cookie_username, AccountStatus::Valid, level)
+                }
+                crate::sites::douyu::AccountProfileLookup::Unavailable => {
+                    let status =
+                        match crate::sites::douyu::cookie_session_status(&cookie, &route).await {
+                            Some(true) => AccountStatus::Valid,
+                            Some(false) => AccountStatus::Expired,
+                            None => AccountStatus::Unknown,
+                        };
+                    (cookie_username, status, None)
+                }
+            }
         }
         // 虎牙的显示名同样来自 Cookie 的 `udb_n`，探针只决定登录态徽标。它走信令
         // 网关的 `verifyCookie`（与发送弹幕前的校验同一条链路），因为虎牙的 Web
@@ -168,7 +198,7 @@ pub async fn account_get_profile(
                 Some(false) => AccountStatus::Expired,
                 None => AccountStatus::Unknown,
             };
-            (cookie_username, status)
+            (cookie_username, status, None)
         }
         _ => {
             let status = if has_cookie {
@@ -176,7 +206,7 @@ pub async fn account_get_profile(
             } else {
                 AccountStatus::None
             };
-            (cookie_username, status)
+            (cookie_username, status, None)
         }
     };
 
@@ -184,6 +214,7 @@ pub async fn account_get_profile(
         username,
         has_cookie,
         status,
+        level,
     })
 }
 
@@ -356,6 +387,7 @@ pub async fn account_qr_login_cancel(site_id: SiteId, qr_key: String) -> AppResu
 
 #[tauri::command(async)]
 pub async fn account_qr_login_poll(
+    app: AppHandle,
     state: State<'_, AppState>,
     site_id: SiteId,
     qr_key: String,
@@ -432,6 +464,9 @@ pub async fn account_qr_login_poll(
                 })?;
             } else {
                 crate::account::set_cookie(&conn, &site_id, &cookie)?;
+            }
+            if site_id == SiteId::Douyu {
+                state.douyu_checkin.account_changed(&conn, &app, true);
             }
             Ok(AccountQrLoginPoll {
                 status: AccountQrLoginStatus::Success,

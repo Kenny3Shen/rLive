@@ -62,6 +62,11 @@ import { directPlayerPath } from "@/features/iptv/iptvRoute";
 import { isHttpUrl } from "@/features/iptv/playlistSource";
 import { FieldTip } from "@/features/settings/FieldTip";
 import { SwitchField } from "@/features/settings/SwitchField";
+import {
+  DOUYU_CHECKIN_QUERY_KEY,
+  DouyuCheckinButton,
+  useDouyuCheckin,
+} from "@/features/settings/DouyuCheckinButton";
 import { LiveStartNotificationSettings } from "@/features/settings/LiveStartNotificationSettings";
 import { ImageCacheField } from "@/features/settings/CacheSettings";
 import { AppLogField } from "@/features/settings/AppLogField";
@@ -157,6 +162,7 @@ type AccountProfile = {
   username: string | null;
   has_cookie: boolean;
   status: "none" | "valid" | "expired" | "unknown";
+  level?: number | null;
 };
 
 export function bilibiliAppAuthPresentation(
@@ -295,7 +301,7 @@ const settingsCategorySearchText: Record<SettingsCategory, string> = {
   recording:
     "录制 设置 默认 弹幕 后台 离开 自动 分割 时长 保存 路径 目录 ASS 导出 分辨率 字体 不透明度 描边 阴影 粗体 屏蔽 正则 FFmpeg 超时 重连 HLS 分片 重试",
   account:
-    "账号 平台账号 bilibili 哔哩哔哩 B站 Bilibili TV douyu 斗鱼 huya 虎牙 douyin 抖音 cookie 登录 扫码 授权 App 个性化 推荐 story 短视频 UID 到期 移除",
+    "账号 平台账号 bilibili 哔哩哔哩 B站 Bilibili TV douyu 斗鱼 自动签到 等级 huya 虎牙 douyin 抖音 cookie 登录 扫码 授权 App 个性化 推荐 story 短视频 UID 到期 移除",
   data: "数据 保存 路径 位置 目录 应用 局域网 同步 Wi-Fi 配对 发送 接收 导入 导出 配置 档案 缓存 图片缓存 图片 头像 封面 清除 清理 占用 空间 cache",
   about: "关于 rLive 当前版本 version 项目主页 github 免责声明 运行日志 log 报错 错误 诊断",
 };
@@ -905,10 +911,13 @@ function AccountCard({
     async (message: string) => {
       if (isDanmakuSendCookieSite(siteId)) markDanmakuCookieChanged();
       refreshCookieDependentQueries();
+      if (siteId === "douyu") {
+        void queryClient.invalidateQueries({ queryKey: DOUYU_CHECKIN_QUERY_KEY });
+      }
       await refreshProfile();
       setNotice(message);
     },
-    [markDanmakuCookieChanged, refreshCookieDependentQueries, refreshProfile, siteId],
+    [markDanmakuCookieChanged, queryClient, refreshCookieDependentQueries, refreshProfile, siteId],
   );
 
   function closeLoginDialog() {
@@ -957,9 +966,11 @@ function AccountCard({
   }
 
   const displayName = profile?.username ?? null;
+  const accountLevel = !profileLoading && profile?.status === "valid" ? profile.level : null;
   const hasCookie = profile?.has_cookie ?? false;
   const account = accountPresentation(profile?.status ?? "none", hasCookie, profileLoading);
   const accountState = account.label;
+  const douyuCheckin = useDouyuCheckin(siteId === "douyu" && hasCookie && !account.autoClearCookie);
 
   // 只有平台明确拒绝会话时才自动登出。Unknown（网络失败、风控、平台不支持验证）
   // 只是“没能确认”，删掉 Cookie 会丢掉用户可能仍然可用的凭据。
@@ -1015,6 +1026,11 @@ function AccountCard({
             {displayName && (
               <span className="min-w-0 truncate text-sm text-muted-foreground">{displayName}</span>
             )}
+            {typeof accountLevel === "number" && (
+              <Badge variant="secondary" className="tabular-nums">
+                等级 {accountLevel}
+              </Badge>
+            )}
           </div>
           {account.showUnverifiedHint && (
             <FieldDescription className="text-muted-foreground">
@@ -1023,6 +1039,12 @@ function AccountCard({
             </FieldDescription>
           )}
           {notice && <FieldDescription role="status">{notice}</FieldDescription>}
+          {douyuCheckin.statusText && (
+            <FieldDescription role="status" aria-live="polite">
+              {douyuCheckin.statusText}
+            </FieldDescription>
+          )}
+          {douyuCheckin.error && <FieldError>{douyuCheckin.error}</FieldError>}
           {profileError && <FieldError>{profileError}</FieldError>}
           <div className="mt-3 flex flex-wrap items-center gap-2 sm:hidden">
             {qrLogin && (
@@ -1036,18 +1058,21 @@ function AccountCard({
               输入
             </Button>
             {hasCookie && (
-              <Button
-                variant="destructive"
-                size="sm"
-                disabled={clearing}
-                onClick={() => {
-                  setLogoutError(null);
-                  setLogoutOpen(true);
-                }}
-              >
-                <LogOut data-icon="inline-start" aria-hidden />
-                退出
-              </Button>
+              <div className="flex items-center gap-2">
+                <Button
+                  variant="destructive"
+                  size="sm"
+                  disabled={clearing}
+                  onClick={() => {
+                    setLogoutError(null);
+                    setLogoutOpen(true);
+                  }}
+                >
+                  <LogOut data-icon="inline-start" aria-hidden />
+                  退出
+                </Button>
+                <DouyuCheckinButton checkin={douyuCheckin} />
+              </div>
             )}
           </div>
         </FieldContent>
@@ -1076,6 +1101,7 @@ function AccountCard({
               退出登录
             </Button>
           )}
+          <DouyuCheckinButton checkin={douyuCheckin} />
         </div>
       </Field>
       {/* 与 Bilibili TV 行同理：弹窗唯一挂载，两个响应式行都只放触发按钮。

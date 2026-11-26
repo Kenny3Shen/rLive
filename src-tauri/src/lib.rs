@@ -7,6 +7,7 @@ mod danmu_rs;
 mod db;
 mod disk_cache;
 mod dlna;
+mod douyu_checkin;
 mod error;
 mod follow_notifications;
 mod http_client;
@@ -84,6 +85,7 @@ use commands::danmaku_send_history::{
 };
 use commands::diagnostics::{app_log_clear, app_log_report, app_log_snapshot};
 use commands::dlna::{dlna_cast, dlna_search_devices, dlna_status, dlna_stop};
+use commands::douyu_checkin::{douyu_checkin_set_enabled, douyu_checkin_status};
 use commands::follow::{
     follow_add, follow_list, follow_refresh, follow_refresh_auto_record, follow_refresh_selected,
     follow_remove, follow_set_auto_record, follow_set_tags, tag_list, tag_remove, tag_upsert,
@@ -382,6 +384,9 @@ pub fn run() {
             state.recording.attach_app_handle(app.handle().clone());
             let video_download = state.video_download.clone();
             app.manage(state);
+            app.state::<AppState>()
+                .douyu_checkin
+                .attach(app.handle().clone());
             // 下载 worker 通过 `AppHandle::state` 读取登录态与代理设置，
             // 因此必须在 `manage` 之后才允许它启动。
             video_download.attach(app.handle().clone());
@@ -445,6 +450,8 @@ pub fn run() {
             account_qr_login_start,
             account_qr_login_poll,
             account_qr_login_cancel,
+            douyu_checkin_status,
+            douyu_checkin_set_enabled,
             site_list,
             site_get_categories,
             site_get_recommend,

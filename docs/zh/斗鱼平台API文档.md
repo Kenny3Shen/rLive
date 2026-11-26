@@ -1,7 +1,7 @@
 # 斗鱼平台 API 文档
 
-面向要修改斗鱼适配器的开发者，说明浏览、播放签名、账号与实时弹幕的接入方式，以及发送结果如何判定。
-当前状态：浏览、播放、弹幕接收、扫码/Cookie 登录、普通弹幕发送与会话级自动发送均已支持，发送已在测试直播间完成端到端验证。
+面向要修改斗鱼适配器的开发者，说明浏览、播放签名、账号签到与实时弹幕的接入方式。
+当前状态：浏览、播放、弹幕接收、扫码/Cookie 登录、客户端每日自动签到、普通弹幕发送与会话级自动发送均已接入；弹幕发送已在测试直播间完成端到端验证。
 
 ## 能力总览
 
@@ -12,6 +12,7 @@
 | 播放与清晰度 | 已支持 | 使用 `getEncryption` 加密描述符 + 本地 MD5 链签名的 `getH5PlayV1` 获取线路和清晰度。保存了账号 Cookie 时原画（`rate = 0`）可正常取到；未保存时上游会把原画请求降级为蓝光4M。 |
 | 实时弹幕接收 | 已支持 | 连接斗鱼弹幕网关，过滤高频进场噪声并展示普通消息与礼物事件。 |
 | 账号 | 已支持 | 可扫码登录或手动保存完整 Cookie；只保存在当前设备。设置页读取账号摘要时探测登录态，失效会提示并自动退出。 |
+| 客户端每日签到 | 可选开启 | 按账号默认关闭。开启后在 rLive 运行期间按北京时间签到，不进入直播间，也不包含鱼吧、粉丝团签到。 |
 | 普通弹幕发送与会话级自动发送 | 已验证 | 已在测试直播间完成发送；每个片段仍按平台确认和真实回显处理。 |
 
 ## rLive 接入接口
@@ -97,11 +98,13 @@ loginreq → loginres → getEncryption → livreq → livres → lsigreq → ch
 
 会话级自动发送入口在房间标题栏右侧、移动端「更多房间操作」和全屏「更多操作」，默认关闭且不持久化，需当前 Cookie/可发送状态和文本校验都有效才可由用户主动开启，登录本身不会启动自动发送。开启时立即发送首段，把换行和连续空白压缩为一个空格，再按 grapheme 拆成每段最多 20 个用户可见字符且不超过斗鱼 UTF-16 上限的有序片段，末段后从首段循环。请求不重叠，后续发送起始至少相隔当前会话设置的发送间隔。
 
-### 登录态探测
+### 账号等级与登录态探测
 
-斗鱼没有第一方的账号资料读接口，因此 `account_get_profile` 用只需要登录态、返回体最小的关注列表首页作为会话探针：`wgapi/livenc/liveweb/follow/list?sort=0&cid1=0&offset=0&limit=1`。请求保留已保存的设备字段，仅在缺失时补上与搜索一致的兜底 `dy_did` / `acf_did`，并遵守应用代理设置。
+`account_get_profile` 通过斗鱼网页页头使用的 `GET https://www.douyu.com/lapi/member/api/getInfo?client_type=0` 读取当前账号资料。等级取自成功响应中的 `msg.exp_info.lev`，不是 `msg.exp` 的总经验，也不是粉丝团等级。无法读取等级时不显示等级。
 
-判定对「失效」保持保守，因为设置页会据此自动退出登录：
+资料接口无法确认会话时（包括收到匿名响应），使用关注列表首页作为后备探针：`wgapi/livenc/liveweb/follow/list?sort=0&cid1=0&offset=0&limit=1`。两种请求均遵守应用代理设置，保留已保存的设备字段，仅在缺失时补上与搜索一致的兜底 `dy_did` / `acf_did`；资料请求不跟随重定向。
+
+后备探针对「失效」保持保守，因为设置页会据此自动退出登录：
 
 | 应答 | 判定 |
 | --- | --- |
@@ -110,6 +113,14 @@ loginreq → loginres → getEncryption → livreq → livres → lsigreq → ch
 | 其它非零 `error`、非 JSON、缺字段、HTTP 失败或网络错误 | 一律留在「未知」，不改动已保存的 Cookie。 |
 
 其它非零取值是业务或风控失败（例如搜索接口的 `error = 8` 需要完成验证），不能当作会话已失效。显示名来自 Cookie 自身的 `acf_username`，因此探针不可用时仍然可用。
+
+### 客户端每日签到
+
+`douyu_checkin_status` 与 `douyu_checkin_set_enabled` 读取和更新当前账号的本地签到设置；`douyu-checkin-updated` 通知设置页重新读取状态。后端调度按北京时间划分日期，成功或平台确认已经签到后，当天不再请求。平台明确拒绝凭据后暂停到重新登录；只有连接未建立或 HTTP 429 才有限重试。请求可能已送达但回执无法确认时，当天不再重发，提示到斗鱼客户端核对。应用退出后不执行，换号不会继承另一个账号的设置或结果。
+
+签到使用 `POST https://apiv2.douyucdn.cn/h5nc/sign/sendSign`，从已保存 Cookie 的 `acf_uid`、`acf_biz`、`acf_stk`、`acf_ct`、`acf_ltkid` 构建客户端 `token`，只随 URL 编码表单发送。请求遵守应用代理设置，不发送完整 Cookie、不跟随重定向。只有状态码一致、奖励列表结构正确的 `data.sign_pl` 才确认为签到成功；成功应答中的 `data: []` 表示今日已签到。回执若包含账号标识，必须与当前账号一致。空对象、错误响应和不符合结构的回执均不记为完成。
+
+表单请求和回执校验参考 [Fy1Sync 的客户端签到](https://github.com/Fy1ng/Fy1Sync/blob/c1704b9ea5058588e677ab38fa29e93e2be94aa1/server/douyu/checkInActions.ts)，已签到的空数组语义参考 [DouyuEx](https://github.com/qianjiachun/douyuEx/blob/master/src/packages/Sign/Sign_Client.js)。成功、已签到和回执异常由本地测试覆盖，尚未使用真实账号验证签到成功。
 
 ### 结果语义
 
@@ -135,7 +146,9 @@ loginreq → loginres → getEncryption → livreq → livres → lsigreq → ch
 
 - 站点与播放：`src-tauri/src/sites/douyu/mod.rs`
 - 播放签名：`src-tauri/src/sites/douyu/sign.rs`
+- 账号资料与等级：`src-tauri/src/sites/douyu/profile.rs`（入口为 `sites::douyu::lookup_account_profile`）
 - Cookie 处理与会话有效性探针：`src-tauri/src/sites/douyu/session.rs`（入口仍为 `sites::douyu::cookie_session_status`）
+- 客户端签到请求与调度：`src-tauri/src/sites/douyu/checkin.rs`、`src-tauri/src/douyu_checkin.rs`
 - 弹幕接收与发送状态机：`src-tauri/src/danmu_rs/douyu.rs`
 - 扫码登录：`src-tauri/src/account/douyu_qr.rs`
 - command、授权与本机冷却：`src-tauri/src/commands/danmaku.rs`

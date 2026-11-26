@@ -15,6 +15,7 @@ pub mod danmaku_favorite;
 pub mod danmaku_send_history;
 pub mod diagnostics;
 pub mod dlna;
+pub mod douyu_checkin;
 pub mod follow;
 pub mod history;
 pub mod http;

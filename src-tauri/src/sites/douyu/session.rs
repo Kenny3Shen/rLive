@@ -10,8 +10,8 @@ pub(super) use crate::sites::cookie::{merge_cookie_values, normalize_cookie};
 // 无法识别的响应当成一次成功的登录确认。
 use crate::sites::json::json_i64_opt as json_strict_i64;
 
-/// 只需要登录态、返回体最小的斗鱼 Web 接口。斗鱼没有第一方的「账号资料」
-/// 读接口，因此用关注列表的第一页作为会话探针。
+/// 只需要登录态、返回体最小的斗鱼 Web 接口。账号资料接口无法确认会话时，
+/// 用关注列表的第一页作为后备探针。
 const SESSION_PROBE_URL: &str =
     "https://www.douyu.com/wgapi/livenc/liveweb/follow/list?sort=0&cid1=0&offset=0&limit=1";
 /// 该 Web 网关对未登录和已过期会话统一返回 `error = -1`

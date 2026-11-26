@@ -1,8 +1,12 @@
 //! 斗鱼直播站点客户端。
 
+mod checkin;
+mod profile;
 mod session;
 mod sign;
 
+pub(crate) use checkin::{DailyCheckinOutcome, daily_checkin, daily_checkin_account_id};
+pub(crate) use profile::{AccountProfileLookup, lookup as lookup_account_profile};
 pub use session::cookie_session_status;
 use session::{is_douyu_cookie_url, merge_cookie_values, normalize_cookie};
 
