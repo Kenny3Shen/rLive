@@ -11,6 +11,7 @@ import {
   nextFullscreenLayerToExit,
   playerVolumeForKeyStep,
   roomPlayerDisplayError,
+  roomSidePanelLayout,
   usesStackedRoomSidePanel,
 } from "../src/features/room/PlayerPane";
 import {
@@ -60,6 +61,13 @@ describe("播放器交互边界", () => {
         sidePanelOverlaysPlayer: overlay,
       }),
     ).toBe(expected);
+  });
+
+  test("网页全屏隐藏侧栏后舞台不再保留 16:9 堆叠", () => {
+    expect(roomSidePanelLayout(true, true, false)).toEqual({ visible: true, stacked: true });
+    expect(roomSidePanelLayout(true, true, true)).toEqual({ visible: false, stacked: false });
+    expect(roomSidePanelLayout(true, false, false)).toEqual({ visible: false, stacked: false });
+    expect(roomSidePanelLayout(false, true, false)).toEqual({ visible: true, stacked: false });
   });
 
   test.each([

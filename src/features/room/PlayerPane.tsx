@@ -218,8 +218,13 @@ export function shouldShowRoomDanmakuPanel(
  *
  * 隐藏不等于卸载：挂载仍由 `shouldRetainRoomSidePanel` 控制，因此退出后弹幕队列与滚动位置都还在。
  */
-function showRoomSidePanel(sidePanelOpen: boolean, webFullscreen: boolean): boolean {
-  return sidePanelOpen && !webFullscreen;
+export function roomSidePanelLayout(
+  stackedSidePanel: boolean,
+  sidePanelOpen: boolean,
+  webFullscreen: boolean,
+) {
+  const visible = sidePanelOpen && !webFullscreen;
+  return { visible, stacked: stackedSidePanel && visible };
 }
 
 /**
@@ -690,7 +695,11 @@ function PlayerPaneContent({
   );
   const mobileDrawerOpen = compactLandscapeViewport && sidePanelOpen;
   // 网页全屏要让出右侧栏。只影响可见性，不影响挂载，因此退出后弹幕队列与滚动位置都还在。
-  const sidePanelVisible = showRoomSidePanel(sidePanelOpen, webFullscreen);
+  const { visible: sidePanelVisible, stacked: stackedPlayerLayout } = roomSidePanelLayout(
+    stackedSidePanel,
+    sidePanelOpen,
+    webFullscreen,
+  );
   const floatingDanmakuActive = shouldRunFloatingDanmaku({
     danmakuActive,
     osdOn,
@@ -702,10 +711,9 @@ function PlayerPaneContent({
     player.mode !== "fullscreen";
   const compactLandscapeSidePanelClassName =
     "absolute inset-y-0 right-0 z-50 h-full w-[min(22rem,78vw)] max-w-full overscroll-contain rounded-l-2xl border-l border-border/80 pb-[env(safe-area-inset-bottom)] pr-[env(safe-area-inset-right)] shadow-2xl";
-  // 堆叠只与「侧栏可见」和「非原生全屏」有关：`player.mode` 比浏览器
+  // 舞台堆叠取决于侧栏实际可见，且不是原生全屏：`player.mode` 比浏览器
   // `:fullscreen` 晚一帧，而 CSS 要在同一帧恢复 16:9（见 styles.css 的
   // `data-stage-stacked`），因此这个标记不能读 `player.mode` 的过渡态。
-  const stackedPlayerLayout = stackedSidePanel && sidePanelOpen;
   const stackedPlayer = stackedPlayerLayout && player.mode !== "fullscreen";
   // 流内顶栏已删除（所有端统一）：房间身份与工具始终住在画面内的 HUD，
   // HUD 只要身份或动作有东西可画就挂载。
