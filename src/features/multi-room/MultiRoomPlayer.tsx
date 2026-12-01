@@ -14,7 +14,7 @@ import {
   type ReactNode,
 } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { ChevronLeft, CircleAlert, Maximize2, RefreshCw, X } from "lucide-react";
+import { ArrowLeftRight, ChevronLeft, CircleAlert, RefreshCw, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Button as MediaButton } from "@/components/videojs/ui/button";
@@ -958,7 +958,7 @@ function MultiRoomPlayerContent({ room, main, dragHandle }: MultiRoomPlayerProps
               portalContainer={playerStageRef}
               onClick={() => setMainRoom(room.key)}
             >
-              <Maximize2 aria-hidden />
+              <ArrowLeftRight aria-hidden />
             </OverlayIconButton>
           )}
           <OverlayIconButton label="刷新此路" portalContainer={playerStageRef} onClick={retry}>
