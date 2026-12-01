@@ -4,6 +4,7 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import { InputGroupButton } from "@/components/ui/input-group";
 import { SearchHistoryField } from "@/shared/components/SearchHistoryField";
 import { cn } from "@/lib/utils";
+import { videoSearchSuggestions } from "./videoApi";
 import { VIDEO_SEARCH_QUERY_PARAM, videoSearchPath } from "./videoRoute";
 
 /**
@@ -12,7 +13,7 @@ import { VIDEO_SEARCH_QUERY_PARAM, videoSearchPath } from "./videoRoute";
  * 关键词住在 URL（`?q=`，与直播搜索页同一取向）：条在 Shell、结果在路由页，
  * 两者不共享状态也能对齐——提交即导航，返回/前进时草稿跟着 URL 回放。
  *
- * 历史记忆与浮层交给 `SearchHistoryField`（直播搜索页共用同一份实现）。
+ * 历史记忆和服务商联想共用 `SearchHistoryField` 的浮层。
  *
  * 提交按钮与直播搜索页同款：一枚内嵌在输入组右端的图标按钮，不写「搜索」二字。
  * 头部这条 bar 在移动端要同时容下返回键、输入框与提交键，带文字的大按钮会把
@@ -42,6 +43,7 @@ export function VideoSearchBar({ className }: { className?: string }) {
       value={draft}
       onValueChange={setDraft}
       committedKeyword={keyword}
+      suggestions={{ provider: "bilibili", fetch: videoSearchSuggestions }}
       placeholder="搜索 B 站视频…"
       ariaLabel="搜索视频"
       autoFocusWhenEmpty

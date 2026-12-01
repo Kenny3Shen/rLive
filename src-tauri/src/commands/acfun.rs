@@ -64,6 +64,17 @@ pub async fn acfun_video_search(
 }
 
 #[tauri::command]
+pub async fn acfun_video_search_suggestions(
+    state: State<'_, AppState>,
+    keyword: String,
+) -> AppResult<Vec<String>> {
+    content_client(&state)?
+        .0
+        .video_search_suggestions(&keyword)
+        .await
+}
+
+#[tauri::command]
 pub async fn acfun_video_get_detail(
     state: State<'_, AppState>,
     id: String,

@@ -29,6 +29,10 @@ export function acfunVideoSearch(keyword: string, page: number): Promise<AcfunVi
   return invokeCmd<AcfunVideoListPage>("acfun_video_search", { keyword, page });
 }
 
+export function acfunVideoSearchSuggestions(keyword: string): Promise<string[]> {
+  return invokeCmd<string[]>("acfun_video_search_suggestions", { keyword });
+}
+
 export function acfunVideoGetDetail(id: string): Promise<AcfunVideoDetail> {
   return invokeCmd<AcfunVideoDetail>("acfun_video_get_detail", { id });
 }

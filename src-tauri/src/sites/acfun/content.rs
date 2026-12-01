@@ -265,6 +265,34 @@ impl AcfunContentClient {
         })
     }
 
+    /// 视频搜索联想。AcFun 只提供 JSONP 响应，因此固定回调名后在这里剥离外壳，
+    /// 只把内部 JSON 交给解析器，绝不在应用内执行上游脚本。
+    pub(crate) async fn video_search_suggestions(&self, keyword: &str) -> AppResult<Vec<String>> {
+        let keyword = keyword.trim();
+        if keyword.is_empty() {
+            return Ok(Vec::new());
+        }
+        let url = reqwest::Url::parse_with_params(
+            &format!("{ORIGIN}/rest/pc-direct/search/suggest"),
+            [("count", "6"), ("keyword", keyword), ("callback", "rlive")],
+        )
+        .map_err(|_| Self::error("acfun_search_invalid", "AcFun 搜索联想参数无效"))?;
+        let response = self
+            .client
+            .get(url)
+            .header("user-agent", CONTENT_USER_AGENT)
+            .header("referer", CONTENT_REFERER)
+            .send()
+            .await
+            .map_err(|error| Self::network_error("视频搜索联想", error))?;
+        Self::check_status(response.status(), "视频搜索联想")?;
+        let text = response
+            .text()
+            .await
+            .map_err(|error| Self::network_error("视频搜索联想", error))?;
+        parse_video_search_suggestions(&text)
+    }
+
     async fn video_page(&self, video_id: &str, part_index: Option<u32>) -> AppResult<Value> {
         let video_id = normalize_content_id(video_id, "ac")?;
         let suffix = part_index
@@ -634,6 +662,31 @@ fn api_result(value: &Value, what: &str) -> AppResult<()> {
             message,
         ))
     }
+}
+
+fn parse_video_search_suggestions(raw: &str) -> AppResult<Vec<String>> {
+    let text = raw.trim().trim_end_matches(';');
+    let json = text
+        .strip_prefix("rlive(")
+        .and_then(|value| value.strip_suffix(')'))
+        .ok_or_else(|| parse_error("AcFun 视频搜索联想返回无法识别的数据"))?;
+    let value: Value = serde_json::from_str(json)
+        .map_err(|_| parse_error("AcFun 视频搜索联想返回无法识别的数据"))?;
+    api_result(&value, "视频搜索联想")?;
+    let Some(values) = value.get("suggestKeywords") else {
+        return Ok(Vec::new());
+    };
+    let values = values
+        .as_array()
+        .ok_or_else(|| parse_error("AcFun 视频搜索联想缺少 suggestKeywords 数组"))?;
+    let mut seen = HashSet::new();
+    Ok(values
+        .iter()
+        .map(json_str)
+        .map(|value| clean_title(&value))
+        .filter(|value| !value.is_empty() && seen.insert(value.clone()))
+        .take(6)
+        .collect())
 }
 
 fn required_array<'a>(value: &'a Value, field: &str, what: &str) -> AppResult<&'a [Value]> {
@@ -2065,9 +2118,23 @@ mod tests {
         article_channels_from_navigation, article_item_from_feed, article_next_cursor,
         decode_html_entities, extract_js_object, indexed_page_has_more, parse_article_blocks,
         parse_comment_page, parse_comment_reply_page, parse_duration, parse_play_source,
-        parse_required_items, required_array, required_total, safe_media_url, total_has_more,
-        video_item_from_feed, video_item_from_search,
+        parse_required_items, parse_video_search_suggestions, required_array, required_total,
+        safe_media_url, total_has_more, video_item_from_feed, video_item_from_search,
     };
+
+    #[test]
+    fn parses_jsonp_video_search_suggestions_without_executing_script() {
+        let raw = r#"rlive({"result":0,"suggestKeywords":[" 动画 ","动画","<em>游戏</em>",""] });"#;
+        assert_eq!(
+            parse_video_search_suggestions(raw).unwrap(),
+            ["动画", "游戏"]
+        );
+        assert_eq!(
+            parse_video_search_suggestions(r#"rlive({"result":0,"requestId":"x"})"#).unwrap(),
+            Vec::<String>::new()
+        );
+        assert!(parse_video_search_suggestions("alert(1)").is_err());
+    }
 
     #[test]
     fn extracts_embedded_json_without_executing_page_scripts() {

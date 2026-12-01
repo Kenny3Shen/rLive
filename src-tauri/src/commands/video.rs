@@ -821,6 +821,16 @@ pub async fn video_search(
         .await
 }
 
+#[tauri::command]
+pub async fn video_search_suggestions(
+    state: State<'_, AppState>,
+    keyword: String,
+) -> AppResult<Vec<String>> {
+    resolve_bilibili(&state)?
+        .video_search_suggestions(&keyword)
+        .await
+}
+
 /// 搜索筛选的分区表（tids）。与 [`crate::sites::bilibili::VIDEO_ZONES`] 的分区榜
 /// rid 是两套 ID，搜索接口只认 tid，因此单独成表而非复用 `video_zone_list`。
 #[tauri::command]

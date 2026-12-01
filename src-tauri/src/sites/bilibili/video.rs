@@ -711,6 +711,46 @@ pub fn parse_search_videos(raw: &str, page: u32) -> AppResult<VideoListPage> {
     )
 }
 
+/// 解析视频搜索联想 `result.tag[]`。
+///
+/// 上游会同时给 `value` 与 `term`，两者通常是同一段纯文本；选择时仍去掉搜索
+/// 接口常见的高亮标签，并按首次出现顺序去重，避免下拉出现重复项。
+pub fn parse_search_suggestions(raw: &str) -> AppResult<Vec<String>> {
+    let root: Value =
+        serde_json::from_str(raw).map_err(|_| video_err("视频搜索联想返回无法识别的数据"))?;
+    let code = root.get("code").map(as_i64).unwrap_or(-1);
+    if !matches!(code, 0 | 3) {
+        return Err(video_err(format!("视频搜索联想返回 code={code}")));
+    }
+    if code == 3 {
+        return Ok(Vec::new());
+    }
+    let tags = root
+        .pointer("/result/tag")
+        .and_then(Value::as_array)
+        .ok_or_else(|| video_err("视频搜索联想缺少 result.tag"))?;
+    let mut seen = HashSet::new();
+    Ok(tags
+        .iter()
+        .filter_map(|tag| {
+            let value = tag
+                .get("value")
+                .map(as_str)
+                .map(|value| strip_em_tags(&value).trim().to_string())
+                .filter(|value| !value.is_empty())
+                .or_else(|| {
+                    tag.get("term")
+                        .map(as_str)
+                        .map(|value| strip_em_tags(&value).trim().to_string())
+                        .filter(|value| !value.is_empty())
+                });
+            value
+        })
+        .filter(|value| seen.insert(value.clone()))
+        .take(10)
+        .collect())
+}
+
 /// 解析 UP 主空间视频列表 `data.list.vlist[]`（WBI 签名接口 `x/space/wbi/arc/search`）。
 pub fn parse_uploader_videos(raw: &str) -> AppResult<VideoListPage> {
     json_items(
@@ -1580,6 +1620,29 @@ impl BilibiliSite {
             .await?;
         parse_search_videos(&text, page)
     }
+
+    /// 视频搜索联想。公开接口，不依赖登录态；空关键词直接返回空列表。
+    pub async fn video_search_suggestions(&self, keyword: &str) -> AppResult<Vec<String>> {
+        let keyword = keyword.trim();
+        if keyword.is_empty() {
+            return Ok(Vec::new());
+        }
+        let text = self
+            .get_json_request(
+                "https://s.search.bilibili.com/main/suggest",
+                &[
+                    ("term", keyword.to_string()),
+                    ("main_ver", "v1".to_string()),
+                    ("func", "suggest".to_string()),
+                    ("suggest_type", "accurate".to_string()),
+                ],
+                true,
+                super::ResponseChecks::Raw,
+            )
+            .await?;
+        parse_search_suggestions(&text)
+    }
+
     /// UP 主空间视频列表（`x/space/wbi/arc/search`）。
     ///
     /// 获取指定 UP 主的投稿视频，支持分页与排序。需要 WBI 签名。
@@ -2644,6 +2707,31 @@ mod tests {
         let last = parse_search_videos(&raw, 2).unwrap();
         assert!(!last.has_more);
         assert!(parse_search_videos("{}", 1).is_err());
+    }
+
+    #[test]
+    fn parse_search_suggestions_strips_highlight_and_dedupes() {
+        let raw = serde_json::json!({
+            "code": 0,
+            "result": {
+                "tag": [
+                    { "value": "<em class=\"suggest_high_light\">原神</em>攻略", "term": "原神攻略" },
+                    { "term": "原神剧情" },
+                    { "value": "", "term": "原神卡池" },
+                    { "value": " 原神攻略 " }
+                ]
+            }
+        })
+        .to_string();
+        assert_eq!(
+            parse_search_suggestions(&raw).unwrap(),
+            ["原神攻略", "原神剧情", "原神卡池"]
+        );
+        assert_eq!(
+            parse_search_suggestions(r#"{"code":3,"result":{"tag":[]}}"#).unwrap(),
+            Vec::<String>::new()
+        );
+        assert!(parse_search_suggestions("{}").is_err());
     }
 
     #[test]

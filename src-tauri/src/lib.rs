@@ -46,7 +46,8 @@ use commands::acfun::{
     acfun_article_get_detail, acfun_article_get_feed, acfun_article_search,
     acfun_video_get_comment_replies, acfun_video_get_comments, acfun_video_get_danmaku,
     acfun_video_get_detail, acfun_video_get_play_info, acfun_video_get_recommend,
-    acfun_video_get_section, acfun_video_get_sections, acfun_video_search, acfun_video_stop_play,
+    acfun_video_get_section, acfun_video_get_sections, acfun_video_search,
+    acfun_video_search_suggestions, acfun_video_stop_play,
 };
 #[cfg(target_os = "android")]
 use commands::android_navigation::AndroidNavigation;
@@ -119,8 +120,8 @@ use commands::video::{
     video_get_online_total, video_get_pgc_index, video_get_play_info, video_get_player_meta,
     video_get_popular, video_get_recommend, video_get_related, video_get_season, video_get_story,
     video_get_storyboard, video_get_subtitle, video_get_uploader_story, video_get_zone,
-    video_preload_next, video_search, video_search_zone_list, video_stop_play,
-    video_uploader_videos, video_zone_list,
+    video_preload_next, video_search, video_search_suggestions, video_search_zone_list,
+    video_stop_play, video_uploader_videos, video_zone_list,
 };
 use commands::video_download::{
     video_download_delete, video_download_list, video_download_open, video_download_open_directory,
@@ -464,6 +465,7 @@ pub fn run() {
             acfun_video_get_recommend,
             acfun_video_get_section,
             acfun_video_search,
+            acfun_video_search_suggestions,
             acfun_video_get_detail,
             acfun_video_get_play_info,
             acfun_video_get_danmaku,
@@ -519,6 +521,7 @@ pub fn run() {
             video_danmaku_send,
             video_get_related,
             video_search,
+            video_search_suggestions,
             video_search_zone_list,
             video_uploader_videos,
             video_get_archive,

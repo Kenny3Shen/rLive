@@ -4,6 +4,7 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import { InputGroupButton } from "@/components/ui/input-group";
 import { SearchHistoryField } from "@/shared/components/SearchHistoryField";
 import { cn } from "@/lib/utils";
+import { acfunVideoSearchSuggestions } from "./acfunApi";
 import { ACFUN_SEARCH_QUERY_PARAM, acfunSearchPath, type AcfunView } from "./acfunRoute";
 
 const SEARCH_HISTORY_KEY: Record<AcfunView, string> = {
@@ -28,6 +29,9 @@ export function AcfunSearchBar({ className, view }: { className?: string; view: 
       value={draft}
       onValueChange={setDraft}
       committedKeyword={keyword}
+      suggestions={
+        view === "video" ? { provider: "acfun", fetch: acfunVideoSearchSuggestions } : undefined
+      }
       placeholder={view === "video" ? "搜索 AcFun 视频…" : "搜索 AcFun 文章…"}
       ariaLabel="搜索 AcFun"
       autoFocusWhenEmpty

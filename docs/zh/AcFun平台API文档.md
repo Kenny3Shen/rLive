@@ -12,6 +12,8 @@ AcFun 提供直播、视频与文章三个内容区。直播使用现有站点�
 
 文章分类条首项「综合」展示全部文章；选择真实子分区后只浏览该分区，再点「综合」会清除筛选。综合入口不使用空分区 ID，后端仅返回上游导航中真实的文章子分区。
 
+AcFun 视频搜索会请求官网的关键词联想。平台返回候选词时，可点按候选，或用上下方向键选中后按 Enter 搜索。如果平台没有候选或请求失败，仍可直接提交关键词。文章搜索继续使用本地搜索历史。
+
 视频和文章列表复用 B 站视频卡片的呈现组件：16:9 封面、封面内统计、固定两行标题与日期／作者行保持一致，列表不显示介绍性文案或重复页标题。文章摘要留在详情页，卡片只展示标题与必要元数据。
 
 视频播放页沿用现有沉浸式布局：宽窗口左侧为无留白的黑色舞台，右侧详情栏在 `lg` 为 320px、`xl` 为 340px；窄窗口按视频实测画幅排列舞台和下方详情。顶部 HUD 和底部控制栏共用现有尺寸、定位与显隐规则。作者、标题、统计和可折叠简介放在详情信息卡中，多 P 稿件另有选集卡。桌面底部操作栏与 HUD 菜单提供复制原链接和在浏览器中打开；加载及错误阶段保留返回入口。
@@ -40,6 +42,7 @@ AcFun 首页只挂载一份内容页面，避免在 B 站四个保活页签面�
 | 视频热门日榜   | `POST /rest/pc-direct/rank/channel`                 | 全站日榜最多 100 条，按本地页码分批展示                                   |
 | 视频频道列表   | `POST /rest/pc-direct/channel/resource/query/match` | 按频道、页码和发布时间获取稿件                                            |
 | 视频和文章搜索 | `GET /rest/pc-direct/search/{video\|article}`       | 使用上游 `pCursor` 分页，保留稿件类型                                     |
+| 视频搜索联想   | `GET /rest/pc-direct/search/suggest`                 | 带 `keyword`、`count` 和固定 `callback`；Rust 解析 JSONP 中的 `suggestKeywords`，上游省略字段时视为无候选 |
 | 视频详情和播放 | `www.acfun.cn/v/ac{id}` 的 `window.videoInfo`       | 读取分 P 与 `ksPlayJson`，HLS 通过现有 Rust `stream_proxy` 改写清单与分片 |
 | 视频弹幕       | `POST /rest/pc-direct/new-danmaku/list`             | 使用分 P 的 `videoId` 作为 `resourceId`，`resourceType=9`；每页请求 200 条，沿 `pcursor` 拉取至 `no_more`，按弹幕 ID 去重与毫秒位置排序 |
 | 视频和文章主评论 | `GET /rest/pc-direct/comment/list`                  | `sourceId` 分别使用视频或文章 ID，统一使用 `sourceType=3`；`commentCount` 含主评论与回复，最热模式先置顶热门评论，后续按时间分页 |

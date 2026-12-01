@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { Search, Trash2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -17,11 +18,12 @@ import {
 } from "@/shared/searchHistory";
 
 /**
- * 带「搜索历史」下拉的查询字段，直播搜索页与视频搜索条共用。
+ * 带搜索历史和可选服务商联想的查询字段，直播与视频搜索表面共用。
  *
  * 关键词仍由调用方受控（`value`/`onValueChange`，通常与 URL 对齐），本组件只管
- * 历史记忆与下拉的开合：提交（表单或点历史项）时把词并入历史再回调 `onSubmit`，
- * 下拉只在**尚未提交关键词**（`committedKeyword` 为空）时弹出，绝不盖住结果卡片。
+ * 历史记忆、联想请求与下拉的开合。关键词为空时显示历史；输入与已提交词不同的
+ * 新词时，防抖请求调用方指定的服务商联想。提交、点按或键盘选中时都会把词并入
+ * 历史再回调 `onSubmit`，联想失败则静默回退为普通搜索。
  *
  * `children` 渲染在输入组之后、表单之内，用来放提交按钮或范围下拉——两个搜索
  * 表面各自的额外控件因此不必复制这套浮层逻辑。
@@ -45,6 +47,12 @@ export type SearchHistoryFieldProps = {
   endAdornment?: ReactNode;
   /** 渲染在输入组之后、表单之内的额外控件（提交按钮 / 范围下拉）。 */
   children?: ReactNode;
+  /** 输入新关键词时请求服务商联想；直播搜索等场景可省略。 */
+  suggestions?: {
+    /** 参与 TanStack Query 缓存键的服务商标识。 */
+    provider: string;
+    fetch: (keyword: string) => Promise<string[]>;
+  };
 };
 
 export function SearchHistoryField({
@@ -60,37 +68,84 @@ export function SearchHistoryField({
   inputGroupClassName,
   endAdornment,
   children,
+  suggestions,
 }: SearchHistoryFieldProps) {
   const [history, setHistory] = useState<string[]>(() => readSearchHistory(historyKey));
-  const [showHistory, setShowHistory] = useState(false);
+  const [showPanel, setShowPanel] = useState(false);
+  const [inputFocused, setInputFocused] = useState(false);
+  const [isComposing, setIsComposing] = useState(false);
+  const [debouncedKeyword, setDebouncedKeyword] = useState("");
+  const [activeSuggestionIndex, setActiveSuggestionIndex] = useState(-1);
   const inputRef = useRef<HTMLInputElement>(null);
   const fieldRef = useRef<HTMLDivElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const composingRef = useRef(false);
   const inputId = useId();
-  const historyPanelId = useId();
+  const panelId = useId();
+  const listboxId = useId();
+  const suggestionFetcher = suggestions?.fetch;
+  const suggestionProvider = suggestions?.provider;
 
   // 空态进入（或返回/前进回到空搜索页）自动聚焦，直接开打关键词。
   useEffect(() => {
     if (autoFocusWhenEmpty && !committedKeyword) inputRef.current?.focus();
   }, [autoFocusWhenEmpty, committedKeyword]);
 
+  const draftKeyword = value.trim();
+  const shouldRequestSuggestions =
+    showPanel &&
+    inputFocused &&
+    Boolean(suggestionFetcher) &&
+    draftKeyword.length > 0 &&
+    !isComposing &&
+    draftKeyword !== committedKeyword.trim();
+
+  useEffect(() => {
+    if (!shouldRequestSuggestions) return;
+    const timer = window.setTimeout(() => setDebouncedKeyword(draftKeyword), 250);
+    return () => window.clearTimeout(timer);
+  }, [draftKeyword, shouldRequestSuggestions]);
+
+  const requestKeyword =
+    shouldRequestSuggestions && debouncedKeyword === draftKeyword ? debouncedKeyword : "";
+
+  const suggestionsQuery = useQuery({
+    queryKey: ["search-suggestions", suggestionProvider, requestKeyword],
+    queryFn: () => suggestionFetcher!(requestKeyword),
+    enabled: Boolean(suggestionFetcher) && requestKeyword.length > 0,
+    retry: false,
+    refetchOnWindowFocus: false,
+    staleTime: 60_000,
+  });
+
+  const suggestionItems = requestKeyword ? (suggestionsQuery.data ?? []) : [];
+  const activeSuggestion = suggestionItems[activeSuggestionIndex];
+
   const commitHistory = (keyword: string) => {
     const updated = addSearchHistoryEntry(history, keyword);
     writeSearchHistory(historyKey, updated);
     setHistory(updated);
-    setShowHistory(false);
+    setActiveSuggestionIndex(-1);
+    setShowPanel(false);
   };
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const trimmed = value.trim();
-    if (!trimmed) return;
+    if (!trimmed || composingRef.current) return;
     commitHistory(trimmed);
     onSubmit(trimmed);
   };
 
   const handleHistoryClick = (item: string) => {
     onValueChange(item);
-    setShowHistory(false);
+    setShowPanel(false);
+    onSubmit(item);
+  };
+
+  const handleSuggestionClick = (item: string) => {
+    onValueChange(item);
+    commitHistory(item);
     onSubmit(item);
   };
 
@@ -106,13 +161,36 @@ export function SearchHistoryField({
     setHistory(updated);
   };
 
-  // 只在空态（尚未出结果）弹出，绝不会盖住结果卡片。
-  const historyOpen = showHistory && history.length > 0 && !committedKeyword;
+  const historyVisible =
+    showPanel && history.length > 0 && !committedKeyword && (!suggestions || !draftKeyword);
+  const suggestionsVisible = suggestionItems.length > 0;
+  const panelOpen = historyVisible || suggestionsVisible;
+  const activeSuggestionId = activeSuggestion ? `${listboxId}-${activeSuggestionIndex}` : undefined;
+
+  const isInsideSearchSurface = (target: EventTarget | null) =>
+    target instanceof Node &&
+    Boolean(fieldRef.current?.contains(target) || panelRef.current?.contains(target));
+
+  const moveActiveSuggestion = (offset: -1 | 1) => {
+    const count = suggestionItems.length;
+    const current = activeSuggestion ? activeSuggestionIndex : offset > 0 ? -1 : 0;
+    const next = (current + offset + count) % count;
+    setActiveSuggestionIndex(next);
+    document.getElementById(`${listboxId}-${next}`)?.scrollIntoView({ block: "nearest" });
+  };
 
   return (
-    <form onSubmit={handleSubmit} className={cn("flex min-w-0 items-center gap-2", className)}>
+    <form
+      onSubmit={handleSubmit}
+      onBlur={(event) => {
+        if (isInsideSearchSurface(event.relatedTarget)) return;
+        setShowPanel(false);
+        setActiveSuggestionIndex(-1);
+      }}
+      className={cn("flex min-w-0 items-center gap-2", className)}
+    >
       <Popover
-        open={historyOpen}
+        open={panelOpen}
         // 输入框自己就是 trigger：不套 PopoverTrigger —— 它的 useButton 会给
         // 容器盖上 role="button"，而 button 里裹 textbox 是坏语义。用 triggerId
         // 登记，否则受控 popup 停在 data-starting-style 上永远不过渡进场。
@@ -122,14 +200,12 @@ export function SearchHistoryField({
           // 焦点始终留在输入框（浮层之外），Base UI 因此把两件事误判成关闭：
           // 点输入框挪光标算 outside press，聚焦输入框算 focus out。
           // 只要事件仍落在这块字段里就不是真的离开，否则光标一点历史就没了。
-          const stillInField =
-            details.reason === "outside-press" || details.reason === "focus-out"
-              ? details.event.target instanceof Node &&
-                (fieldRef.current?.contains(details.event.target) ||
-                  fieldRef.current?.contains(document.activeElement))
-              : false;
-          if (stillInField) return;
-          setShowHistory(false);
+          const stillInSearchSurface =
+            (details.reason === "outside-press" && isInsideSearchSurface(details.event.target)) ||
+            (details.reason === "focus-out" && isInsideSearchSurface(document.activeElement));
+          if (stillInSearchSurface) return;
+          setShowPanel(false);
+          setActiveSuggestionIndex(-1);
         }}
       >
         <InputGroup ref={fieldRef} className={cn("min-w-0 flex-1", inputGroupClassName)}>
@@ -139,12 +215,49 @@ export function SearchHistoryField({
             type="text"
             placeholder={placeholder}
             value={value}
-            onChange={(event) => onValueChange(event.target.value)}
-            onFocus={() => setShowHistory(true)}
+            onChange={(event) => {
+              setActiveSuggestionIndex(-1);
+              if (suggestions) setShowPanel(true);
+              onValueChange(event.target.value);
+            }}
+            onFocus={() => {
+              setInputFocused(true);
+              setShowPanel(true);
+            }}
+            onBlur={() => setInputFocused(false)}
+            onCompositionStart={() => {
+              composingRef.current = true;
+              setIsComposing(true);
+            }}
+            onCompositionEnd={() => {
+              composingRef.current = false;
+              setIsComposing(false);
+            }}
+            onKeyDown={(event) => {
+              if (composingRef.current || event.nativeEvent.isComposing) return;
+              if ((event.key === "ArrowDown" || event.key === "ArrowUp") && suggestionsVisible) {
+                event.preventDefault();
+                moveActiveSuggestion(event.key === "ArrowDown" ? 1 : -1);
+                return;
+              }
+              if (event.key === "Escape" && (suggestions ? showPanel : panelOpen)) {
+                event.preventDefault();
+                setShowPanel(false);
+                setActiveSuggestionIndex(-1);
+                return;
+              }
+              if (event.key === "Enter" && activeSuggestion) {
+                event.preventDefault();
+                handleSuggestionClick(activeSuggestion);
+              }
+            }}
             aria-label={ariaLabel}
-            aria-haspopup="dialog"
-            aria-expanded={historyOpen}
-            aria-controls={historyOpen ? historyPanelId : undefined}
+            role={suggestions ? "combobox" : undefined}
+            aria-autocomplete={suggestions ? "list" : undefined}
+            aria-haspopup={suggestions && !historyVisible ? "listbox" : "dialog"}
+            aria-expanded={panelOpen}
+            aria-controls={suggestionsVisible ? listboxId : historyVisible ? panelId : undefined}
+            aria-activedescendant={activeSuggestionId}
             autoComplete="off"
           />
           {value && (
@@ -154,6 +267,8 @@ export function SearchHistoryField({
                 aria-label="清除输入"
                 onClick={() => {
                   onValueChange("");
+                  setActiveSuggestionIndex(-1);
+                  if (suggestions) setShowPanel(true);
                   inputRef.current?.focus();
                 }}
               >
@@ -165,50 +280,83 @@ export function SearchHistoryField({
         </InputGroup>
         {/* 焦点留在输入框：下拉是提示而非取值控件，开合都不该打断打字。 */}
         <PopoverContent
-          id={historyPanelId}
+          id={panelId}
+          ref={panelRef}
           anchor={fieldRef}
           align="start"
-          aria-label="搜索历史"
+          aria-label={historyVisible ? "搜索历史" : "搜索建议"}
           initialFocus={false}
           finalFocus={false}
           className="w-(--anchor-width) gap-0 overflow-hidden p-0"
         >
-          <div className="flex items-center justify-between border-b border-border px-3 py-2">
-            <span className="text-xs text-muted-foreground">搜索历史</span>
-            <Button
-              type="button"
-              variant="link"
-              size="sm"
-              onClick={handleClearHistory}
-              className="h-auto p-0 text-xs"
+          {historyVisible && (
+            <div className="flex items-center justify-between border-b border-border px-3 py-2">
+              <span className="text-xs text-muted-foreground">搜索历史</span>
+              <Button
+                type="button"
+                variant="link"
+                size="sm"
+                onClick={handleClearHistory}
+                className="h-auto p-0 text-xs"
+              >
+                清空
+              </Button>
+            </div>
+          )}
+          {historyVisible ? (
+            <div className="max-h-60 overflow-y-auto">
+              {history.map((item) => (
+                <div key={item} className="flex items-center gap-1 px-3 py-2 hover:bg-muted">
+                  <button
+                    type="button"
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={() => handleHistoryClick(item)}
+                    className="flex min-w-0 flex-1 items-center gap-2 text-left text-sm"
+                  >
+                    <Search className="size-3.5 text-muted-foreground" aria-hidden />
+                    <span className="flex-1 truncate">{item}</span>
+                  </button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-xs"
+                    aria-label={`删除搜索历史“${item}”`}
+                    onClick={() => handleRemoveHistoryItem(item)}
+                    className="text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                  >
+                    <Trash2 aria-hidden />
+                  </Button>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div
+              id={listboxId}
+              role="listbox"
+              aria-label="搜索建议"
+              className="max-h-60 overflow-y-auto"
             >
-              清空
-            </Button>
-          </div>
-          <div className="max-h-60 overflow-y-auto">
-            {history.map((item) => (
-              <div key={item} className="flex items-center gap-1 px-3 py-2 hover:bg-muted">
+              {suggestionItems.map((item, index) => (
                 <button
+                  id={`${listboxId}-${index}`}
+                  key={item}
                   type="button"
-                  onClick={() => handleHistoryClick(item)}
-                  className="flex min-w-0 flex-1 items-center gap-2 text-left text-sm"
+                  role="option"
+                  aria-selected={activeSuggestionIndex === index}
+                  tabIndex={-1}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => handleSuggestionClick(item)}
+                  className={cn(
+                    "flex w-full items-center gap-2 rounded-md px-3 py-2 text-left text-sm hover:bg-muted",
+                    activeSuggestionIndex === index && "bg-muted",
+                  )}
                 >
                   <Search className="size-3.5 text-muted-foreground" aria-hidden />
-                  <span className="flex-1 truncate">{item}</span>
+                  <span className="truncate">{item}</span>
                 </button>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-xs"
-                  aria-label={`删除搜索历史“${item}”`}
-                  onClick={() => handleRemoveHistoryItem(item)}
-                  className="text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
-                >
-                  <Trash2 aria-hidden />
-                </Button>
-              </div>
-            ))}
-          </div>
+              ))}
+            </div>
+          )}
         </PopoverContent>
       </Popover>
       {children}

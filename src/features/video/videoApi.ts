@@ -165,6 +165,10 @@ export function videoSearch(
   });
 }
 
+export function videoSearchSuggestions(keyword: string): Promise<string[]> {
+  return invokeCmd<string[]>("video_search_suggestions", { keyword });
+}
+
 /** 搜索筛选的分区表（tid）。与 `videoZoneList` 的分区榜 rid 是两套 ID。 */
 export function videoSearchZoneList(): Promise<VideoZone[]> {
   return invokeCmd<VideoZone[]>("video_search_zone_list");
