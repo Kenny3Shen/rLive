@@ -29,7 +29,7 @@ import {
   Settings,
   Smartphone,
 } from "lucide-react";
-import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
+import { useLocation, useNavigate, useNavigationType, useSearchParams } from "react-router-dom";
 import { getClientPlatform } from "@/shared/clientPlatform";
 import { preloadImageProxy } from "@/shared/api/imageProxy";
 import { Button } from "@/components/ui/button";
@@ -257,6 +257,20 @@ const VideoSidebar = lazy(() =>
 
 /** 自动连播相关视频的等待时长：播完后留出反悔时间，也比换集慢一拍。 */
 const RELATED_AUTOPLAY_DELAY_MS = 3_000;
+
+type VideoEpisodeNavigationState = {
+  videoEpisodeTransition?: { ownerId: string; startupEntryKey: string };
+};
+
+function episodePlaybackKey(
+  bvid: string | null,
+  cid: number,
+  epId: string | null,
+  qualityQn: number | null,
+  playerRevision: number,
+): string {
+  return JSON.stringify([bvid, cid, epId, qualityQn, playerRevision]);
+}
 /** 移动超过这个距离视为滑动手势，取消长按判定。 */
 const LONG_PRESS_CANCEL_MOVE_PX = 12;
 /**
@@ -309,6 +323,14 @@ function VideoPlayerPageContent() {
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
   const location = useLocation();
+  const navigationType = useNavigationType();
+  // 媒体代理和自动切集状态均由本次页面挂载独占。
+  const playbackOwnerId = useId();
+  const episodeTransition = (location.state as VideoEpisodeNavigationState | null)
+    ?.videoEpisodeTransition;
+  const continuingEpisode =
+    navigationType === "REPLACE" && episodeTransition?.ownerId === playbackOwnerId;
+  const startupEntryKey = continuingEpisode ? episodeTransition.startupEntryKey : location.key;
   /** 舞台 + 详情区的外框：内容滑动调整占比时以它为分母。 */
   const detailsFrameRef = useRef<HTMLElement | null>(null);
   const params = parseVideoPlayParams(searchParams);
@@ -774,7 +796,7 @@ function VideoPlayerPageContent() {
    */
   const resumeQuery = useQuery({
     queryKey: ["video_history_resume", historyKind ?? "", historyOid],
-    enabled: historyKind !== null && historyOid.length > 0,
+    enabled: !continuingEpisode && historyKind !== null && historyOid.length > 0,
     queryFn: () => videoHistoryFind(historyKind!, historyOid),
     staleTime: Infinity,
     gcTime: 0,
@@ -786,6 +808,7 @@ function VideoPlayerPageContent() {
    * `historyOid` 从空变成 season_id 时会让已经起播的媒体白白重建一次。
    */
   const resumePending =
+    !continuingEpisode &&
     historyKind !== null &&
     ((historyKind === "pgc" && seasonQuery.isPending) ||
       (historyOid.length > 0 && resumeQuery.isPending));
@@ -819,7 +842,8 @@ function VideoPlayerPageContent() {
   useLayoutEffect(() => {
     videoKeyRef.current = videoKey;
   }, [videoKey]);
-  const frameAspectRatio = frameSize?.key === videoKey ? frameSize.ratio : null;
+  const frameAspectRatio =
+    frameSize && (frameSize.key === videoKey || continuingEpisode) ? frameSize.ratio : null;
   /**
    * 列表卡片带来的画幅先验。
    *
@@ -864,7 +888,9 @@ function VideoPlayerPageContent() {
   });
   if (lockSession.fullscreen !== fullscreen.fullscreen || lockSession.videoKey !== videoKey) {
     setLockSession({ fullscreen: fullscreen.fullscreen, videoKey });
-    setFullscreenLocked(false);
+    if (!continuingEpisode || lockSession.fullscreen !== fullscreen.fullscreen) {
+      setFullscreenLocked(false);
+    }
   }
 
   /**
@@ -927,11 +953,10 @@ function VideoPlayerPageContent() {
   const historyResumeAtRef = useRef(0);
   useLayoutEffect(() => {
     historySession.update(historyEntry);
-    historyResumeAtRef.current = videoResumePosition(resumeQuery.data, {
-      cid,
-      epId: params?.epId ?? null,
-    });
-  }, [cid, historyEntry, historySession, params?.epId, resumeQuery.data]);
+    historyResumeAtRef.current = continuingEpisode
+      ? 0
+      : videoResumePosition(resumeQuery.data, { cid, epId: params?.epId ?? null });
+  }, [cid, continuingEpisode, historyEntry, historySession, params?.epId, resumeQuery.data]);
   /**
    * 跨分 P 续播的提示。
    *
@@ -1012,16 +1037,10 @@ function VideoPlayerPageContent() {
     episodes: seasonQuery.data?.episodes,
     archive: archiveQuery.data,
   });
-  /**
-   * 播完后的跳转目标：当前视频自身选集的下一项优先于来源队列的邻项。
-   *
-   * 播放器实例跨多集存活，而稿件详情/分集表晚于它就位，结束回调因此经 ref 读
-   * 最新选集。否则从搜索/投稿队列进入的多 P 稿件（列表项 cid 为 0 占位、取流键
-   * 由历史续播或详情补出）播完时会沿来源队列跳到另一个视频；从推荐/相关流进入
-   * 的（`feed` 队列不自动连播）则直接落到相关视频。
-   */
-  /** 下一分集预加载：只写下一集的 init 段与首个音视频分片，见 `videoPreloadNext`。 */
+  /** 预加载从末片缓冲就绪后开始，双开关开启时同时准备下一集的播放代理。 */
   const videoNextEpisodePreload = useSettingsStore((state) => state.videoNextEpisodePreload);
+  const prepareNextPlayback =
+    videoNextEpisodePreload && autoPlayNext && !loopPlayback && !audioOnly;
   /**
    * 已预热的下一集身份。用 ref 而不是 state：预热是副作用，不驱动渲染；
    * 换集后 cid 变，自然就允许对新的一集再预热一次。
@@ -1041,10 +1060,24 @@ function VideoPlayerPageContent() {
   useLayoutEffect(() => {
     selectionNextItemRef.current = selectionNextItem;
   }, [selectionNextItem]);
+  const episodeNavigationRef = useRef({
+    entryKey: location.key,
+    startupEntryKey,
+    season: seasonQuery.data,
+    seasonUpdatedAt: seasonQuery.dataUpdatedAt,
+  });
+  useLayoutEffect(() => {
+    episodeNavigationRef.current = {
+      entryKey: location.key,
+      startupEntryKey,
+      season: seasonQuery.data,
+      seasonUpdatedAt: seasonQuery.dataUpdatedAt,
+    };
+  }, [location.key, seasonQuery.data, seasonQuery.dataUpdatedAt, startupEntryKey]);
 
   /** 自动连播、控件与快捷键共用导航；是否替换历史由调用方按目标语义决定。 */
   const goToPlaylistItem = useCallback(
-    (item: PlaylistItem, replace = false) => {
+    (item: PlaylistItem, replace = false, state?: VideoEpisodeNavigationState) => {
       navigate(
         videoPlayPath({
           bvid: item.bvid,
@@ -1053,7 +1086,7 @@ function VideoPlayerPageContent() {
           title: item.title,
           aid: item.aid,
         }),
-        { replace },
+        { replace, state },
       );
     },
     [navigate],
@@ -1134,9 +1167,13 @@ function VideoPlayerPageContent() {
     }
   }, [archiveQuery.data, bvid, cid, rawCid]);
 
-  /** 每次页面挂载独占代理，不复用另一轮页面可能已经停止的 query 结果。 */
-  const playbackOwnerId = useId();
   const [playbackSessions] = useState(() => new VideoPlaybackSessions(videoStopPlay));
+  useLayoutEffect(() => {
+    if (!prepareNextPlayback) {
+      playbackSessions.releaseNext();
+      preloadedNextRef.current = null;
+    }
+  }, [playbackSessions, prepareNextPlayback]);
 
   /** 取流结果是有所有权的资源，只有显式换画质/重试才申请新会话。 */
   const playInfoQuery = useQuery({
@@ -1169,6 +1206,9 @@ function VideoPlayerPageContent() {
             media_cache: videoNextEpisodePreload && !audioOnly,
           }),
         {
+          preparedKey: prepareNextPlayback
+            ? episodePlaybackKey(bvid, cid, epId, qualityQn, playerRevision)
+            : null,
           autoRecoveryCheck: (held) => {
             const media = videoRef.current;
             const stillHeldSource =
@@ -1250,9 +1290,10 @@ function VideoPlayerPageContent() {
     chromeReady: playbackChromeReady,
     release: releaseStartup,
   } = useVideoStartupGate(playbackStartupKey);
+  const controlsAvailable = playbackChromeReady || continuingEpisode;
   useVideoStartupReveal({
     containerRef: detailsFrameRef,
-    entryKey: location.key,
+    entryKey: startupEntryKey,
     ready: playbackChromeReady,
     orientation: portraitOrientation ? "portrait" : "landscape",
     mobileClient,
@@ -1529,7 +1570,16 @@ function VideoPlayerPageContent() {
   const seekTo = useCallback(
     (target: number) => {
       const media = videoRef.current;
-      if (!media || !Number.isFinite(target)) return;
+      const activeSource = activeMediaSourceRef.current;
+      if (
+        !media ||
+        media.readyState === 0 ||
+        !activeSource ||
+        activeSource.url !== playUrlRef.current ||
+        !Number.isFinite(target)
+      ) {
+        return;
+      }
       // 上限离时长留 0.25s 余量：跳到正正好 duration 会被媒体元素当成播放结束，
       // 留余量让最后一帧真的播出来、再自然触发 ended（自动连播走它的正常路径）。
       const clamped = Math.max(0, duration > 0 ? Math.min(target, duration - 0.25) : target);
@@ -1551,28 +1601,43 @@ function VideoPlayerPageContent() {
    * 换集/换画质/重试都换取流地址，闸门因此自然重新关闭，新会话的末片再次进
    * 缓冲前不会放行。
    *
-   * 只做一次（按下一集身份 + 画质去重），失败不重试也不上报 —— 预热是尽力而为
-   * 的加速，切集时自然会走正常取流。
+   * 按当前代理、下一集身份和预加载模式去重。准备代理失败时，切集照常取流。
    */
-  const nextPreloadKey = selectionNextItem
-    ? `${selectionNextItem.bvid}:${selectionNextItem.cid}:${selectionNextItem.epId ?? ""}:${qualityQn ?? ""}`
-    : null;
+  const preloadEpisode = videoEndedTargets(selectionNextItem, nextItem, playlistKind).episode;
   useEffect(() => {
     // 仅音频模式不启用分片缓存（后端忽略该位），预热也不会被读回，直接不做。
     if (!mediaReady || !videoNextEpisodePreload || audioOnly || loading || playbackError) return;
     // 末片闸门：当前会话的最后一个分片还没进缓冲，就不碰下一集的取流。
     if (!playUrl || tailBufferedUrl !== playUrl) return;
-    if (!nextPreloadKey || preloadedNextRef.current === nextPreloadKey) return;
-    const next = selectionNextItem;
-    if (!next) return;
-    preloadedNextRef.current = nextPreloadKey;
-    void videoPreloadNext({
-      bvid: next.bvid || null,
-      cid: next.cid,
-      ep_id: next.epId,
-      qn: qualityQn,
-      audio_only: false,
-    }).catch(() => undefined);
+    if (!preloadEpisode || preloadEpisode.cid <= 0) {
+      playbackSessions.releaseNext();
+      preloadedNextRef.current = null;
+      return;
+    }
+    const next = preloadEpisode;
+    const key = episodePlaybackKey(
+      next.bvid || null,
+      next.cid,
+      next.epId,
+      qualityQn,
+      playerRevision,
+    );
+    const preloadKey = JSON.stringify([playUrl, key, prepareNextPlayback]);
+    if (preloadedNextRef.current === preloadKey) return;
+    preloadedNextRef.current = preloadKey;
+    const request = () =>
+      videoPreloadNext(
+        {
+          bvid: next.bvid || null,
+          cid: next.cid,
+          ep_id: next.epId,
+          qn: qualityQn,
+          audio_only: false,
+        },
+        prepareNextPlayback,
+      );
+    if (prepareNextPlayback) playbackSessions.prepareNext(key, request);
+    else void request().catch(() => undefined);
   }, [
     mediaReady,
     videoNextEpisodePreload,
@@ -1581,8 +1646,10 @@ function VideoPlayerPageContent() {
     playbackError,
     tailBufferedUrl,
     playUrl,
-    nextPreloadKey,
-    selectionNextItem,
+    playbackSessions,
+    playerRevision,
+    preloadEpisode,
+    prepareNextPlayback,
     qualityQn,
   ]);
 
@@ -1756,11 +1823,9 @@ function VideoPlayerPageContent() {
       if (cancelled) return;
       const measured = videoAspectRatio(media);
       setFrameSize((current) => {
-        // 换画质、重试与「仅音频」切换都会重建媒体，新节点在首个元数据前报告 0×0。
-        // 那不是「画幅未知」而是「还没量」，当成 null 会撤销 Android 的方向锁，
-        // 正在全屏的播放器随物理方向转回竖屏并连带退出全屏。同一稿件内沿用旧值，
-        // 换集（videoKey 变化）才丢弃。
-        const previous = current?.key === videoKey ? current.ratio : null;
+        // 承接上一集时，在新集量出画幅前保留原布局与全屏方向锁。
+        const previous =
+          current && (current.key === videoKey || continuingEpisode) ? current.ratio : null;
         const ratio = retainMeasuredAspectRatio(previous, measured);
         if (current?.key === videoKey && current.ratio === ratio) return current;
         return { key: videoKey, ratio };
@@ -1901,6 +1966,11 @@ function VideoPlayerPageContent() {
         return;
       }
       if (action === "stop") return;
+      const entryKey = episodeNavigationRef.current.entryKey;
+      const canContinueEpisode = () =>
+        playKind === "dash" &&
+        !playerSettingsRef.current.audioOnly &&
+        useSettingsStore.getState().videoNextEpisodePreload;
       /**
        * 跳转前重读一遍状态：等待期间用户可能自己换了片、按了暂停，或关掉了
        * 正在生效的那个连播开关。`action` 已经定下这一轮走哪条路，这里只校验
@@ -1911,6 +1981,7 @@ function VideoPlayerPageContent() {
         if (
           cancelled ||
           sequence !== endedSequence ||
+          (window.history.state?.key ?? "default") !== entryKey ||
           !playerRef.current?.ended ||
           userPausedRef.current ||
           current.loopPlayback
@@ -1918,8 +1989,10 @@ function VideoPlayerPageContent() {
           return false;
         return action === "next" ? current.autoPlayNext : current.autoPlayRelated;
       };
-      // 自动连播相关视频是「看完了随便接着看」，比换集多留两秒。
-      const delay = action === "related" ? RELATED_AUTOPLAY_DELAY_MS : 1_000;
+      // 即时切集也等 dash.js 处理完本次 ended，避免重入引擎的收尾流程。
+      let delay = 1_000;
+      if (action === "related") delay = RELATED_AUTOPLAY_DELAY_MS;
+      if (action === "next" && canContinueEpisode()) delay = 0;
       endedTimer = setTimeout(() => {
         if (action === "related") {
           playRelatedItem(stillWanted);
@@ -1938,11 +2011,25 @@ function VideoPlayerPageContent() {
           action === "next"
             ? latest.episode
             : ((current.autoPlayNext ? latest.episode : null) ?? latest.list);
-        if (target) {
-          goToPlaylistItem(
-            target,
-            shouldReplacePlaylistHistory(target === latest.episode ? "selection" : current.kind),
-          );
+        if (!target) return;
+        const sameWork = target === latest.episode;
+        const replace = shouldReplacePlaylistHistory(
+          target === latest.episode ? "selection" : current.kind,
+        );
+        if (sameWork && canContinueEpisode()) {
+          const { startupEntryKey, season, seasonUpdatedAt } = episodeNavigationRef.current;
+          // 同季分集已在当前响应中，侧栏和历史直接复用这份数据。
+          if (season && target.epId && season.episodes.some((item) => item.ep_id === target.epId)) {
+            const key = ["video_season", "", target.epId];
+            if ((queryClient.getQueryState(key)?.dataUpdatedAt ?? 0) < seasonUpdatedAt) {
+              queryClient.setQueryData(key, season, { updatedAt: seasonUpdatedAt });
+            }
+          }
+          goToPlaylistItem(target, replace, {
+            videoEpisodeTransition: { ownerId: playbackOwnerId, startupEntryKey },
+          });
+        } else {
+          goToPlaylistItem(target, replace);
         }
       }, delay);
     }
@@ -2079,15 +2166,18 @@ function VideoPlayerPageContent() {
   }, [
     bvid,
     cid,
+    continuingEpisode,
     epId,
     ensureDanmakuSegments,
     releaseStartup,
     goToPlaylistItem,
     historySession,
     playbackClock,
+    playbackOwnerId,
     playUrl,
     playKind,
     playRelatedItem,
+    queryClient,
     reportVideoProgress,
     resumePending,
     videoKey,
@@ -2717,13 +2807,11 @@ function VideoPlayerPageContent() {
     ],
   );
 
-  // 进入播放页即聚焦画面：键盘快捷键不需要先点一下才生效。`autoFocus` 属性
-  // 只在文档加载期生效，SPA 路由挂载的元素必须命令式聚焦。挂在 cid 上而不是
-  // 仅挂载时：PGC 直入解析完成后舞台才首次挂载（cid 0 → 有效值），换集时也
-  // 重新聚焦——观众接下来的输入几乎总是给播放器的。
+  // 进入播放页或主动换片时聚焦画面。自动切集保留侧栏输入与控件的焦点。
   useEffect(() => {
+    if (continuingEpisode && document.activeElement !== document.body) return;
     stageRef.current?.focus({ preventScroll: true });
-  }, [cid]);
+  }, [cid, continuingEpisode]);
 
   const goBack = useCallback(() => {
     navigateBackFromVideo({
@@ -2860,21 +2948,23 @@ function VideoPlayerPageContent() {
   const blockedUploader = Boolean(
     archiveQuery.data && blockedUploaders?.has(archiveQuery.data.author_mid?.trim() ?? ""),
   );
-  const autoEnterShorts = shouldAutoEnterVideoShorts({
-    mobileClient,
-    bvid,
-    cid,
-    epId,
-    seasonId: params?.seasonId ?? null,
-    archive: archiveQuery.data,
-    frameAspectRatio: autoEntryAspectRatio,
-    audioOnly,
-    videoKey,
-    navigationState: location.state,
-    // 显式打开被屏蔽 UP 的视频（屏蔽名单只影响推荐，不拦路）时留在详情：
-    // 自动分流等于把这条内容又推了一次，正好违背用户屏蔽的意图。
-    blockedUploader,
-  });
+  const autoEnterShorts =
+    !continuingEpisode &&
+    shouldAutoEnterVideoShorts({
+      mobileClient,
+      bvid,
+      cid,
+      epId,
+      seasonId: params?.seasonId ?? null,
+      archive: archiveQuery.data,
+      frameAspectRatio: autoEntryAspectRatio,
+      audioOnly,
+      videoKey,
+      navigationState: location.state,
+      // 显式打开被屏蔽 UP 的视频（屏蔽名单只影响推荐，不拦路）时留在详情：
+      // 自动分流等于把这条内容又推了一次，正好违背用户屏蔽的意图。
+      blockedUploader,
+    });
   useEffect(() => {
     if (!mediaReady) return;
     if (autoShortsKeyRef.current === videoKey) return;
@@ -3368,9 +3458,8 @@ function VideoPlayerPageContent() {
   /** 内容还在播、只是同内容刷新失败：非阻塞提示，不黑屏。 */
   const retainedSourceFailure =
     currentSourceAvailable && playInfoQuery.isError ? playInfoQuery.error : null;
-  const controlsAvailable = playbackChromeReady;
   const showPlaybackDetailsSkeleton =
-    !mobileClient && !playbackChromeReady && !playbackError && !fatalError;
+    !mobileClient && !controlsAvailable && !playbackError && !fatalError;
   const playerBackLabel = fullscreen.fullscreen
     ? "退出全屏"
     : webFullscreen
@@ -3414,7 +3503,7 @@ function VideoPlayerPageContent() {
         data-video-details-frame
         data-vod-mobile={mobileClient ? "true" : undefined}
         data-vod-orientation={portraitOrientation ? "portrait" : "landscape"}
-        data-vod-chrome-ready={playbackChromeReady ? "true" : undefined}
+        data-vod-chrome-ready={controlsAvailable ? "true" : undefined}
         className="flex min-h-0 flex-1 flex-col bg-black lg:flex-row"
       >
         <div
@@ -3509,9 +3598,11 @@ function VideoPlayerPageContent() {
                   fullscreen={fullscreen.fullscreen}
                   nativeFullscreen={!fullscreen.nativeLayer}
                   onToggleWebFullscreen={() => setWebFullscreen((value) => !value)}
-                  disabled={loading}
-                  pictureInPictureDisabled={loading || audioOnly || fullscreen.fullscreen}
-                  refreshDisabled={loading}
+                  disabled={loading || !mediaReady}
+                  pictureInPictureDisabled={
+                    loading || !mediaReady || audioOnly || fullscreen.fullscreen
+                  }
+                  refreshDisabled={loading || !mediaReady}
                   loadError={fullscreen.error}
                   stackedBelowPlayer={compact}
                   compact={compact}
@@ -3928,7 +4019,7 @@ function VideoPlayerPageContent() {
               </div>
             </div>
 
-            {playbackChromeReady && fullscreenLockMounted && (
+            {controlsAvailable && fullscreenLockMounted && (
               <PlayerFullscreenLock
                 ref={lockRef}
                 visible={true}
@@ -3949,20 +4040,20 @@ function VideoPlayerPageContent() {
         {!webFullscreen && (
           <aside
             data-vod-details-aside
-            data-vod-chrome-ready={playbackChromeReady ? "true" : undefined}
+            data-vod-chrome-ready={controlsAvailable ? "true" : undefined}
             tabIndex={-1}
-            aria-label={playbackChromeReady ? "视频详情" : undefined}
-            aria-hidden={!playbackChromeReady}
+            aria-label={controlsAvailable ? "视频详情" : undefined}
+            aria-hidden={!controlsAvailable}
             className={cn(
               // 与直播/IPTV 播放页右侧栏同一套规格：bg-sidebar、边框、断点宽度
               // （320/340，UP 信息卡的「标题 + 播放/评论/发布时间」典型值
               // 单行放下，超长数值退到第二行而非截断），窄屏则列在播放器下方。
               "relative isolate flex min-h-0 flex-1 flex-col border-t border-border/80 bg-sidebar max-md:pb-[env(safe-area-inset-bottom)]",
               "lg:w-[320px] lg:flex-none lg:border-t-0 lg:border-l xl:w-[340px] lg:pb-0",
-              !showPlaybackDetailsSkeleton && !playbackChromeReady && "border-transparent bg-black",
+              !showPlaybackDetailsSkeleton && !controlsAvailable && "border-transparent bg-black",
             )}
           >
-            {playbackChromeReady ? (
+            {controlsAvailable ? (
               <>
                 <Suspense fallback={mobileClient ? null : <VideoSidebarSkeleton />}>
                   <VideoSidebar

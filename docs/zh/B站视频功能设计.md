@@ -286,9 +286,9 @@ message DanmakuElem {
 ### 下一分集预加载（默认关闭）
 
 - 开关住「设置 → 播放与弹幕 → 视频点播」或播放页右侧设置，默认**关闭**：它会额外下载下一集的 init 段与首个音视频分片，不能在升级或首次启动后未经选择就产生流量。
-- 实现复用现有分片缓存而不是另建预热通道：`video_preload_next` 用与正常播放相同的 `video_play_selection` 解出分集轨道，再以 `first_segment_ranges`（`segment_ranges` 的前两项：init + 首片）写入与转发路径**逐字节相同**的缓存键（`{bvid|ep}:{cid}:{qn}:{v|a}:{start}:{end}`）。它不拉起播放代理、不合成 MPD、不占 session；已命中就跳过，失败返回 `Ok(false)` 且调用方忽略。
+- `video_preload_next` 用与正常播放相同的 `video_play_selection` 解出轨道，再以 `first_segment_ranges` 写入与转发路径相同的缓存键（`{bvid|ep}:{cid}:{qn}:{v|a}:{start}:{end}`）。初始化段复用轨道解析时取得的字节，已命中的区间直接跳过。同时开启自动切集且没有循环时，沿用同一份轨道数据提前启动本机代理并生成 MPD。播放页只持有一个待用会话，按分集、画质和重建轮次接管。未命中或准备失败时照常取流，失效或离开页面时释放待用代理。
 - 为什么只取首片：切集要的是「马上出画」，后续分片由播放器按需拉；顺带预取整段就变成一次未经确认的大额流量。`MEDIA_CACHE_PREFIX_SECS`（10s）仍管普通播放写盘的前缀宽度，预热只截到首片。
-- 触发时机是「**当前集的最后一个分片已进缓冲**」之后，而不是「当前集已就绪」：整段还没取完之前，带宽属于正在看的那一集；末片就位说明取流已追到片尾，预热下一集的起播字节才不再与当前播放抢带宽。按「下一集身份 + 画质」去重只做一次，换集后自然对新的一集再预热。仅音频模式不预热。
+- 触发时机是当前集的最后一个分片进缓冲之后。按当前代理、下一集身份、画质和预加载模式去重，换集后自然对新的下一集预热。仅音频模式不预热。
 - 末片判据是 `HTMLMediaElement.buffered` 的末端触到时长（`isVideoTailBuffered`，`src/features/video/videoTailBuffer.ts`）：MSE 下 `buffered` 是视频与音频两条轨缓冲区间的**交集**（规范如此），因此末端触底意味着两条轨的末片都已就位，不需要另建下载账本。容差 `VIDEO_TAIL_BUFFER_EPSILON_SECONDS`（0.25s）只吸收时间轴浮点误差 —— 实测 24 条真实分集里两条轨的时长差最大 0.035s，而分片时长远大于容差，所以「倒数第二片已到」不会被误判成末片。判定在 `timeupdate` / `progress` / `pause` / `seeked` 上跑：`progress` 是 MSE 每次 `appendBuffer` 之后的信号，暂停中的后台缓冲也只有它不依赖播放推进。
 - 闸门状态存「已触底的那一轮会话的取流地址」（`playUrl`）而不是布尔量，也不只存分集身份：换集、**换画质与重试**都会换一份代理地址、缓冲从零开始，旧身份自然失配、闸门随之关闭，不必在渲染期或 effect 里手动重置，也就没有「新会话还在取流、上一轮的 true 已经放行预热」的窗口。地址本身就是一轮代理会话的唯一标识（每轮 `video_get_play_info` 都新绑端口）。
 - 开启后播放页自身的 `video_get_play_info` 才带 `media_cache: true`：预热的字节写在同一个缓存键空间里，不打开读路径预热就白做。默认关闭时保持原有行为（播放页不写分片缓存，见 `VideoPlayRequest.media_cache` 的注释）。
@@ -297,6 +297,8 @@ message DanmakuElem {
 - 单测：`commands::video::tests` 的 `preload_keeps_only_init_and_the_first_segment` / `preload_without_segments_still_writes_init` 钉住首片截断与空分片表行为；`tests/video-settings.test.ts` 钉住两条偏好的默认值与回填。
 
 ### 换集过渡与 seek 边界
+
+- 自动切集和预加载同时开启时，`ended` 后直接替换当前播放历史条目，控制栏与详情区跨条目持续挂载，跳过入场动画。下一集从头播，同季分集复用季详情，起播无需等待续播查询。新地址仍按分集身份交给现有媒体节点加载，首帧和进度等媒体相关操作继续受当前播放会话的就绪状态控制。
 
 - 换集（合集/选集/相关视频跳转，内容身份变化）时不能沿用旧 playInfo：取流查询结果携带发起时的 `videoKey`，只把身份匹配的数据交给播放器；不匹配时停止旧画面/声音并等待新信息。尤其是 A→B 取流失败→重试，TanStack Query 可能再次给出 A 的 placeholder，不能把失败时的 B 路由身份误当成 A 数据的身份。换画质/重试（同内容）仍走旧播放器无缝续播路径。
 - 取流查询由页面实例独占，关闭窗口聚焦/网络重连引起的隐式刷新；显式切换与重试才新建会话。`VideoPlaybackSessions` 复用在途请求所有权池：查询取消或页面卸载后迟到的 IPC 结果会调用 `video_stop_play`；已提交会话保留到旧引擎清理完成后再释放，失败产生的 `undefined` 不会丢掉旧会话引用。`gcTime: 0` 只负责缓存回收，不能替代代理清理。回归见 `tests/video-playback-lifecycle.test.ts`（真实 QueryObserver 的取消与 placeholder 顺序）；实机另查会话交接、失败重试、历史 flush 与卸载迟到结果。

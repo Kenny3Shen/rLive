@@ -617,7 +617,7 @@ function VideoSettingsSections({ idPrefix }: { idPrefix: string }) {
       </Field>
       <SwitchField
         title="预加载下一分集"
-        tip="默认关闭。开启后在当前集最后一个分片加载完之后，才加载下一分集的初始化段与首个音视频分片，会产生额外流量；不预载相关视频。"
+        tip="当前集缓冲到片尾后，预取下一集的起播数据。同时开启自动切集可在播完后直接接续。默认关闭，预加载会消耗额外流量。"
         orientation={orientation}
         checked={videoNextEpisodePreload}
         onCheckedChange={setVideoNextEpisodePreload}

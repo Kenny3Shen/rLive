@@ -52,6 +52,160 @@ function entry(cid: number, title = "标题"): VideoHistoryItem {
 }
 
 describe("VOD query/session 所有权", () => {
+  test("下一集的已准备会话由同 key 查询直接接管，不再重复取流", async () => {
+    const { owner, stopped } = sessions();
+    const client = new QueryClient();
+    owner.prepareNext("B:2", async () => info("B"));
+    await tick();
+    let fallbackCount = 0;
+    const observer = new QueryObserver(client, {
+      queryKey: ["video_play_info", "prepared-next"],
+      queryFn: (context) =>
+        owner.acquireForQuery("B:2", context, async () => {
+          fallbackCount += 1;
+          return info("fallback");
+        }),
+      gcTime: 0,
+      retry: false,
+      staleTime: Infinity,
+      structuralSharing: false,
+    });
+    const unsubscribe = observer.subscribe(() => {});
+    try {
+      await tick();
+      expect(fallbackCount).toBe(0);
+      expect(observer.getCurrentResult().data?.info.session_ids.mpd).toBe("B");
+      owner.retain(observer.getCurrentResult().data!);
+    } finally {
+      unsubscribe();
+      owner.clear();
+      client.clear();
+    }
+    expect(stopped).toEqual(["B"]);
+  });
+
+  test("同内容的画质或播放器版本不同，可用独立 preparedKey 接管 standby", async () => {
+    const { owner, stopped } = sessions();
+    owner.prepareNext("A:1:qn80:rev2", async () => info("prepared"));
+    await tick();
+    let fallbackCount = 0;
+    const next = await owner.acquire(
+      "A:1:qn120:rev3",
+      new AbortController().signal,
+      async () => {
+        fallbackCount += 1;
+        return info("fallback");
+      },
+      { preparedKey: "A:1:qn80:rev2" },
+    );
+    expect(fallbackCount).toBe(0);
+    expect(next.key).toBe("A:1:qn120:rev3");
+    expect(next.info.session_ids.mpd).toBe("prepared");
+    owner.retain(next);
+    owner.clear();
+    expect(stopped).toEqual(["prepared"]);
+  });
+
+  test("preparedKey 显式为 null 时丢弃 standby 并正常取流", async () => {
+    const { owner, stopped } = sessions();
+    owner.prepareNext("A:1:qn80:rev2", async () => info("prepared"));
+    await tick();
+    const next = await owner.acquire(
+      "A:1:qn80:rev2",
+      new AbortController().signal,
+      async () => info("fallback"),
+      { preparedKey: null },
+    );
+    expect(next.info.session_ids.mpd).toBe("fallback");
+    expect(stopped).toEqual(["prepared"]);
+    owner.retain(next);
+    owner.clear();
+    expect(stopped).toEqual(["prepared", "fallback"]);
+  });
+
+  test("准备请求未完成时切到下一集，会等待并接管同一份代理会话", async () => {
+    const { owner, stopped } = sessions();
+    const prepared = deferred<VideoPlayInfo | null>();
+    owner.prepareNext("B:2", () => prepared.promise);
+    let fallbackCount = 0;
+    const result = owner.acquire("B:2", new AbortController().signal, async () => {
+      fallbackCount += 1;
+      return info("fallback");
+    });
+    await tick();
+    expect(fallbackCount).toBe(0);
+
+    prepared.resolve(info("B"));
+    const next = await result;
+    expect(next.info.session_ids.mpd).toBe("B");
+    owner.retain(next);
+    owner.clear();
+    expect(stopped).toEqual(["B"]);
+  });
+
+  test("下一集准备为空或失败时回退正常取流", async () => {
+    for (const outcome of ["empty", "failure"] as const) {
+      const { owner, stopped } = sessions();
+      owner.prepareNext("B:2", async () => {
+        if (outcome === "failure") throw new Error("准备失败");
+        return null;
+      });
+      await tick();
+      const next = await owner.acquire("B:2", new AbortController().signal, async () =>
+        info("fallback"),
+      );
+      expect(next.info.session_ids.mpd).toBe("fallback");
+      owner.retain(next);
+      owner.clear();
+      expect(stopped).toEqual(["fallback"]);
+    }
+  });
+
+  test("切到其他内容会撤销未完成的下一集准备，迟到代理只释放一次", async () => {
+    const { owner, stopped } = sessions();
+    const prepared = deferred<VideoPlayInfo | null>();
+    owner.prepareNext("B:2", () => prepared.promise);
+    const other = await owner.acquire("C:3", new AbortController().signal, async () => info("C"));
+    expect(other.info.session_ids.mpd).toBe("C");
+    prepared.resolve(info("B"));
+    await tick();
+    expect(stopped).toEqual(["B"]);
+    owner.retain(other);
+    owner.clear();
+    expect(stopped).toEqual(["B", "C"]);
+  });
+
+  test("查询在等待准备结果时取消，不启动回退请求且代理只释放一次", async () => {
+    const { owner, stopped } = sessions();
+    const prepared = deferred<VideoPlayInfo | null>();
+    owner.prepareNext("B:2", () => prepared.promise);
+    const controller = new AbortController();
+    let fallbackCount = 0;
+    const result = owner.acquire("B:2", controller.signal, async () => {
+      fallbackCount += 1;
+      return info("fallback");
+    });
+    const rejected = result.catch((error: unknown) => error);
+    controller.abort();
+    prepared.resolve(info("B"));
+    expect(await rejected).toMatchObject({ name: "AbortError" });
+    expect(fallbackCount).toBe(0);
+    owner.clear();
+    expect(stopped).toEqual(["B"]);
+  });
+
+  test("卸载会撤销并释放已完成的下一集准备，但不停止当前 held", async () => {
+    const { owner, stopped } = sessions();
+    const held = await owner.acquire("A:1", new AbortController().signal, async () => info("A"));
+    owner.retain(held);
+    owner.prepareNext("B:2", async () => info("B"));
+    await tick();
+    owner.releaseNext();
+    expect(stopped).toEqual(["B"]);
+    owner.clear();
+    expect(stopped).toEqual(["B", "A"]);
+  });
+
   test("真实卸载在 signal 等待期 clear 后不再启动无人拥有的 IPC", async () => {
     const { owner, stopped } = sessions();
     const client = new QueryClient();

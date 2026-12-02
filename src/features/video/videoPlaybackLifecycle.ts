@@ -4,6 +4,12 @@ import { PendingPlaybackRequests } from "@/features/shorts/pendingPlaybackReques
 
 /** 查询数据必须携带发起时的内容身份，不能从当前路由或 query 状态反推。 */
 export type VideoPlaybackResult = { key: string; info: VideoPlayInfo };
+type PreparedPlayback = {
+  key: string;
+  state: "pending" | "ready" | "claimed" | "cancelled";
+  promise: Promise<VideoPlayInfo | null>;
+  result: VideoPlaybackResult | null;
+};
 /** 自动恢复取流落地时，旧播放器是否仍持有同一会话且已有可播数据。 */
 export type VideoAutoRecoveryDecision = { keepHeld: boolean };
 export type VideoAutoRecoveryCheck = (
@@ -13,6 +19,11 @@ export type VideoAutoRecoveryCheck = (
 /** 一轮取流的撤销判定，以及到达终态时同步结算该轮外部令牌。 */
 export type VideoPlaybackAttempt = {
   autoRecoveryCheck?: VideoAutoRecoveryCheck;
+  /**
+   * standby 的独立匹配身份。缺省沿用本轮查询 key，null 表示不使用并丢弃
+   * standby；页面可把它设为包含画质、播放器版本等完整取流身份的 key。
+   */
+  preparedKey?: string | null;
   /** 正常成功、真实失败、取消和撤销都会结算本轮自动恢复令牌。 */
   onSettled?: () => void;
 };
@@ -54,6 +65,7 @@ export function videoPlaybackForKey(
 export class VideoPlaybackSessions {
   private readonly pending: PendingPlaybackRequests<VideoPlaybackResult>;
   private held: VideoPlaybackResult | null = null;
+  private prepared: PreparedPlayback | null = null;
   private readonly retired = new Set<VideoPlaybackResult>();
   /** acquire/clear 都会作废旧轮次，迟到的结果或错误不能接管新会话。 */
   private epoch = 0;
@@ -93,6 +105,89 @@ export class VideoPlaybackSessions {
       ),
       attempt.onSettled,
     );
+  }
+
+  /**
+   * 准备下一集的完整代理会话。
+   *
+   * 结果只属于这一轮的 standby，不进入 held，也不影响当前播放。下一次对相同
+   * key 的 acquire 会优先接管它；改用别的 key、重新准备或 clear 都会撤销它。
+   * Tauri invoke 不能中途停止，因此晚到的代理会话在这里直接释放。
+   */
+  prepareNext(key: string, request: () => Promise<VideoPlayInfo | null>): void {
+    this.releaseNext();
+    const prepared: PreparedPlayback = {
+      key,
+      state: "pending",
+      promise: Promise.resolve(null),
+      result: null,
+    };
+    this.prepared = prepared;
+    let requestPromise: Promise<VideoPlayInfo | null>;
+    try {
+      requestPromise = request();
+    } catch {
+      prepared.state = "cancelled";
+      if (this.prepared === prepared) this.prepared = null;
+      return;
+    }
+    prepared.promise = requestPromise
+      .then((info) => {
+        if (!info) {
+          if (this.prepared === prepared) this.prepared = null;
+          return null;
+        }
+        const result = { key, info };
+        // 相同 key 的播放查询已经接管，后续由请求池或 held 决定何时释放。
+        if (prepared.state === "claimed") return info;
+        if (prepared.state === "cancelled" || this.prepared !== prepared) {
+          this.stop(info.session_ids);
+          return null;
+        }
+        prepared.state = "ready";
+        prepared.result = result;
+        return info;
+      })
+      .catch(() => {
+        if (this.prepared === prepared) this.prepared = null;
+        return null;
+      });
+  }
+
+  /** 显式丢弃未消费的下一集会话，例如关闭自动切集或预加载设置。 */
+  releaseNext(): void {
+    const prepared = this.prepared;
+    if (!prepared) return;
+    this.prepared = null;
+    if (prepared.state === "claimed") return;
+    prepared.state = "cancelled";
+    if (prepared.result) {
+      this.stop(prepared.result.info.session_ids);
+      prepared.result = null;
+    }
+  }
+
+  /**
+   * 把匹配的准备结果交给本轮 acquire。准备 key 可独立于查询结果 key；显式
+   * null 表示本轮不使用 standby。不同身份说明用户已离开预备的分集，此时
+   * 立即撤销，避免闲置代理泄漏。
+   */
+  private takePrepared(
+    preparedKey: string | null | undefined,
+  ): Promise<VideoPlayInfo | null> | null {
+    if (preparedKey === null) {
+      this.releaseNext();
+      return null;
+    }
+    const prepared = this.prepared;
+    if (!prepared) return null;
+    if (prepared.key !== preparedKey) {
+      this.releaseNext();
+      return null;
+    }
+    this.prepared = null;
+    prepared.state = "claimed";
+    return prepared.promise;
   }
 
   /** 一页只有一条当前取流请求；已返回但尚未提交的旧结果也不能遗留到卸载。 */
@@ -145,10 +240,19 @@ export class VideoPlaybackSessions {
       return held;
     };
     try {
-      const result = await this.pending.acquire(signal, async () => ({
-        key,
-        info: await request(),
-      }));
+      const result = await this.pending.acquire(signal, async () => {
+        const preparedKey = attempt.preparedKey === undefined ? key : attempt.preparedKey;
+        const prepared = this.takePrepared(preparedKey);
+        if (prepared) {
+          const info = await prepared;
+          if (info) return { key, info };
+          // 准备失败后照常取流；查询在等待准备时被撤销，则不能继续发 IPC。
+          if (signal.aborted || epoch !== this.epoch) {
+            throw new DOMException("取流已取消", "AbortError");
+          }
+        }
+        return { key, info: await request() };
+      });
       // Tauri 请求不能中途取消。旧播放器已经缓过来时，释放刚建立的新代理，
       // 返回原 held 对象本身，让 query 的 data/source 保持完全不变。
       const held = keepOwnedHeld(result);
@@ -190,6 +294,7 @@ export class VideoPlaybackSessions {
   clear(): void {
     this.epoch += 1;
     this.pending.clear();
+    this.releaseNext();
     this.releasePrevious();
     const held = this.held;
     this.held = null;

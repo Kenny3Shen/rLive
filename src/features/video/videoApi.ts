@@ -100,13 +100,13 @@ export function videoGetPlayInfo(request: VideoPlayRequest): Promise<VideoPlayIn
 }
 
 /**
- * 为下一分集预热起播字节（init 段 + 首个音视频分片）。
- *
- * 只写分片缓存，不拉起播放代理、不合成 MPD；返回是否两条轨都写成功。
- * 调用方把它当尽力而为的后台动作：失败不得影响当前播放，也不重试。
+ * 为下一分集预热起播字节。自动切集开启时也准备播放代理，返回的会话由调用方接管。
  */
-export function videoPreloadNext(request: VideoPlayRequest): Promise<boolean> {
-  return invokeCmd<boolean>("video_preload_next", { request });
+export function videoPreloadNext(
+  request: VideoPlayRequest,
+  preparePlayback: boolean,
+): Promise<VideoPlayInfo | null> {
+  return invokeCmd<VideoPlayInfo | null>("video_preload_next", { request, preparePlayback });
 }
 
 /** DLNA 投屏源：html5 playurl 的 MP4 直链 + 中继请求头（电视经中继可直连）。 */

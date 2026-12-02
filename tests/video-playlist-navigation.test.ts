@@ -184,8 +184,8 @@ describe("VOD 选集导航历史", () => {
       "goToPlaylistItem(prevItem, shouldReplacePlaylistHistory(playlistKind))",
     );
     expect(player).toContain('shouldReplacePlaylistHistory("selection")');
-    expect(player).toContain(
-      'shouldReplacePlaylistHistory(target === latest.episode ? "selection" : current.kind)',
+    expect(player).toMatch(
+      /shouldReplacePlaylistHistory\(\s*target === latest\.episode \? "selection" : current\.kind,?\s*\)/,
     );
   });
 });

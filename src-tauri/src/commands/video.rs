@@ -17,7 +17,7 @@ use crate::models::video::{
     VideoStoryDirection, VideoStoryboard, VideoUploaderStoryPage,
 };
 use crate::sites::bilibili::BilibiliSite;
-use crate::sites::bilibili::video::VideoTrack;
+use crate::sites::bilibili::video::{VideoPlaySelection, VideoTrack};
 use crate::state::AppState;
 use crate::stream_proxy::{
     PrefetchedInitialization, StreamProxy, StreamProxyStartOptions, VodBackupUrls,
@@ -284,15 +284,18 @@ pub(crate) fn video_stream_headers() -> HashMap<String, String> {
     ])
 }
 
-/// 为下一分集预热起播字节。
+/// 为下一分集预热起播字节，并可同时准备完整播放会话。
 ///
-/// 它**不拉起任何播放代理**，也不合成 MPD：只把该分集的 init 段与首个音视频分片
-/// 写进与正常播放完全相同的分片缓存键。用户在选集里点下一集时，播放器的头两个
-/// Range 请求就落在本机。
+/// `prepare_playback = false` 保持旧行为：只把该分集的 init 段与首个音视频分片
+/// 写进与正常播放完全相同的分片缓存键，不拉起播放代理，也不合成 MPD。
+/// `prepare_playback = true` 会把同一份解析结果继续组装成完整播放会话并返回。
+/// 前端切集时可直接使用返回的会话，避免再请求一次 playurl、重复解析 sidx 和
+/// 重新绑定代理。
 ///
 /// 只取这两段是刻意的：切集要的是「马上出画」，后续分片由播放器按需拉；顺带预取
-/// 整段会变成一次未经确认的大额流量，而这只是预加载。失败一律返回 `Ok(false)`，
-/// 调用方不得因预热失败影响当前播放。
+/// 整段会变成一次未经确认的大额流量，而这只是预加载。字节预热失败不升级为命令
+/// 错误，调用方不得因它影响当前播放。完整会话准备失败则照常返回错误，让调用方
+/// 走普通取流回退。
 ///
 /// 开关在后端也查一次：预加载是会产生流量的行为，设置是它的唯一授权来源，
 /// 不能只靠调用方自觉。
@@ -300,22 +303,42 @@ pub(crate) fn video_stream_headers() -> HashMap<String, String> {
 pub async fn video_preload_next(
     state: State<'_, AppState>,
     request: VideoPlayRequest,
-) -> AppResult<bool> {
+    prepare_playback: Option<bool>,
+) -> AppResult<Option<VideoPlayInfo>> {
     {
         let conn = state.conn()?;
         if !crate::settings::get(&conn)?.video_next_episode_preload {
-            return Ok(false);
+            return Ok(None);
         }
     }
-    let site = match resolve_bilibili(&state) {
-        Ok(site) => site,
-        Err(_) => return Ok(false),
-    };
-    let selection = match site.video_play_selection(&request).await {
-        Ok(selection) => selection,
-        Err(_) => return Ok(false),
-    };
+    let site = resolve_bilibili(&state)?;
+    let selection = site.video_play_selection(&request).await?;
 
+    if !prepare_playback.unwrap_or(false) {
+        // 预热是尽力而为的后台动作；保持旧接口的约定，不把网络失败升级到当前播放。
+        let _ = preload_selection_tracks(&state, &request, &selection).await;
+        return Ok(None);
+    }
+
+    // 两条工作可完全并行：首片预热只写分片缓存，代理准备只绑定播放会话。
+    // 会话准备使用同一份 selection，不能再请求 playurl 或解析一次 sidx。
+    let mut request = request;
+    request.media_cache = Some(true);
+    let (_, prepared) = tokio::join!(
+        preload_selection_tracks(&state, &request, &selection),
+        prepare_video_play_info(&state, &request, &selection),
+    );
+    prepared.map(Some)
+}
+
+/// 把下一分集两条轨的 init 段和首个媒体分片写入共享分片缓存。
+///
+/// 入参复用已经完成 playurl、sidx 与 init 段解析的 selection，不另请求元数据。
+async fn preload_selection_tracks(
+    state: &AppState,
+    request: &VideoPlayRequest,
+    selection: &VideoPlaySelection,
+) -> AppResult<bool> {
     let cache_prefix = format!(
         "{}:{}:{}",
         request
@@ -384,16 +407,22 @@ async fn preload_track(
         if store.get(&key).await.is_some() {
             continue;
         }
-        let Some(bytes) = fetch_range_with(client, headers, &track.base_url, start, end)
-            .await
-            .ok()
-        else {
-            return false;
+        let downloaded;
+        let bytes = if start == 0 && end == track.init_end {
+            // 轨道解析 sidx 时已同时取回初始化段。
+            &track.init_bytes
+        } else {
+            let Ok(fragment) = fetch_range_with(client, headers, &track.base_url, start, end).await
+            else {
+                return false;
+            };
+            downloaded = fragment;
+            &downloaded
         };
         if bytes.len() as u64 != end.saturating_sub(start).saturating_add(1) {
             return false;
         }
-        store.put(&key, &bytes).await;
+        store.put(&key, bytes).await;
     }
     true
 }
@@ -416,7 +445,7 @@ async fn fetch_range_with(
     let response = request.send().await.map_err(|error| {
         AppError::new("video_preload_failed", format!("预加载请求失败: {error}"))
     })?;
-    if !response.status().is_success() {
+    if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
         return Err(AppError::new(
             "video_preload_failed",
             format!("预加载返回 HTTP {}", response.status().as_u16()),
@@ -446,6 +475,18 @@ pub async fn video_get_play_info(
 ) -> AppResult<VideoPlayInfo> {
     let site = resolve_bilibili(&state)?;
     let selection = site.video_play_selection(&request).await?;
+    prepare_video_play_info(&state, &request, &selection).await
+}
+
+/// 用已经解析好的 selection 准备完整播放会话。
+///
+/// 普通取流和下一分集预热共用这条路径，保证代理参数、会话所有权与 MPD 合成
+/// 只有一份实现。部分启动失败由 `PlaybackProxyLease` 回滚本次新代理。
+async fn prepare_video_play_info(
+    state: &AppState,
+    request: &VideoPlayRequest,
+    selection: &VideoPlaySelection,
+) -> AppResult<VideoPlayInfo> {
     let audio_only = request.audio_only.unwrap_or(false);
 
     // 媒体 CDN 有一部分主机在缺少站点 Referer 时直接 403，且部分主机不带 CORS 头，
@@ -624,7 +665,7 @@ pub async fn video_get_play_info(
 
     let mut mpd_url = String::new();
     if !audio_only {
-        let mpd = crate::sites::bilibili::video::build_mpd(&selection, &video_url, &audio_url);
+        let mpd = crate::sites::bilibili::video::build_mpd(selection, &video_url, &audio_url);
         mpd_url = state
             .stream_proxy
             .start_text(
@@ -646,9 +687,9 @@ pub async fn video_get_play_info(
             None => selection.video.sidx.duration_secs(),
         },
         quality: selection.quality,
-        quality_label: selection.quality_label,
+        quality_label: selection.quality_label.clone(),
         codecs: selection.video.codecs.clone(),
-        accept_quality: selection.accept_quality,
+        accept_quality: selection.accept_quality.clone(),
         session_ids,
         audio_only,
         dimension: selection

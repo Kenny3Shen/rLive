@@ -877,9 +877,13 @@ export function VideoSidebar({
       const season = seasonQuery.data;
       return (
         <SidebarCardStack>
-          <SeasonInfoCard key={season.season_id} season={season} episode={currentEpisode} />
+          <SeasonInfoCard
+            key={`season-info:${season.season_id}`}
+            season={season}
+            episode={currentEpisode}
+          />
           <EpisodesPanel
-            key={season.season_id}
+            key={`season-episodes:${season.season_id}`}
             epId={epId!}
             episodes={season.episodes}
             active={value === tab}
