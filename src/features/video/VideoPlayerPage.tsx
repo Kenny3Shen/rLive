@@ -2998,6 +2998,45 @@ function VideoPlayerPageContent() {
     </header>
   );
 
+  /**
+   * 桌面底部 Shell 与播放器 chrome 是两层生命周期。首帧前只延后播放器内部的
+   * HUD 和控制栏；这一行属于页面外壳，从有效播放路由挂载起就要保留，避免加载
+   * 完成时底部突然长出一条横栏并挤压舞台。
+   */
+  const desktopPlayerFooter = !mobileClient && (
+    <footer className="hidden shrink-0 flex-wrap items-center justify-end gap-1.5 border-t border-border/80 bg-sidebar/90 px-3 pt-1.5 pb-[calc(0.375rem+env(safe-area-inset-bottom))] md:flex">
+      {videoDownloadSupported() && (
+        <Button
+          variant="ghost"
+          size="sm"
+          disabled={!playbackChromeReady || !downloadAvailable}
+          onClick={() => setDownloadOpen(true)}
+        >
+          <Download data-icon="inline-start" aria-hidden />
+          下载
+        </Button>
+      )}
+      <Button
+        variant="ghost"
+        size="sm"
+        disabled={!playbackChromeReady || !originalUrl}
+        onClick={copyOriginalUrl}
+      >
+        <Link2 data-icon="inline-start" />
+        复制链接
+      </Button>
+      <Button
+        variant="ghost"
+        size="sm"
+        disabled={!playbackChromeReady || !originalUrl}
+        onClick={openOriginalUrl}
+      >
+        <ExternalLink data-icon="inline-start" />
+        在浏览器中打开
+      </Button>
+    </footer>
+  );
+
   if (!params) {
     return (
       <div className="flex h-full min-h-0 flex-col bg-background">
@@ -3043,6 +3082,7 @@ function VideoPlayerPageContent() {
             )}
           </div>
         </main>
+        {desktopPlayerFooter}
       </div>
     );
   }
@@ -3967,32 +4007,11 @@ function VideoPlayerPageContent() {
           </aside>
         )}
       </main>
-      {/* 底部 Shell 只在桌面端常驻（与直播页底部操作行同一画法）：移动端
-          的两个入口收进顶栏 `⋮` 抽屉。全屏（元素级 top layer）时被舞台盖住，
-          HUD 的 `⋮` 溢出菜单里另有镜像；窗口全屏时从布局卸载。 */}
-      {!webFullscreen && !mobileClient && playbackChromeReady && (
-        <footer className="hidden shrink-0 flex-wrap items-center justify-end gap-1.5 border-t border-border/80 bg-sidebar/90 px-3 pt-1.5 pb-[calc(0.375rem+env(safe-area-inset-bottom))] md:flex">
-          {videoDownloadSupported() && (
-            <Button
-              variant="ghost"
-              size="sm"
-              disabled={!downloadAvailable}
-              onClick={() => setDownloadOpen(true)}
-            >
-              <Download data-icon="inline-start" aria-hidden />
-              下载
-            </Button>
-          )}
-          <Button variant="ghost" size="sm" disabled={!originalUrl} onClick={copyOriginalUrl}>
-            <Link2 data-icon="inline-start" />
-            复制链接
-          </Button>
-          <Button variant="ghost" size="sm" disabled={!originalUrl} onClick={openOriginalUrl}>
-            <ExternalLink data-icon="inline-start" />
-            在浏览器中打开
-          </Button>
-        </footer>
-      )}
+      {/* 底部 Shell 在桌面端从页面挂载起常驻（与直播页底部操作行同一画法）：
+          首帧前也保留这一行的几何，移动端的两个入口收进顶栏 `⋮` 抽屉。全屏
+          （元素级 top layer）时被舞台盖住，HUD 的 `⋮` 溢出菜单里另有镜像；
+          窗口全屏时从布局卸载。 */}
+      {!webFullscreen && desktopPlayerFooter}
       <VideoDownloadDialog
         open={downloadOpen}
         onOpenChange={setDownloadOpen}
