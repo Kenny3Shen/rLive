@@ -1,7 +1,7 @@
 import { onBackButtonPress } from "@tauri-apps/api/app";
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import { useEffect, useLayoutEffect, useRef } from "react";
-import { useLocation, useNavigate } from "react-router-dom";
+import { useEffect } from "react";
+import { useNavigate } from "react-router-dom";
 import { getClientPlatform } from "@/shared/clientPlatform";
 import { CATEGORY_PARAM } from "@/features/category/categorySelection";
 import {
@@ -140,16 +140,7 @@ export function dispatchAndroidBackEvent(target: EventTarget): boolean {
  * 永远收不到返回事件；收敛到页面侧后所有路由上的浮层都能先消费 Back。
  */
 export function AndroidBackNavigator() {
-  const { pathname, search } = useLocation();
   const navigate = useNavigate();
-  // 返回事件可能在任意路由上到达；用最新位置应答，避免每次路由变化都
-  // 注销重注册监听器（异步间隙会让 Back 落到 WebView 原生历史回退）。
-  const locationRef = useRef({ pathname, search });
-  // latest-ref：渲染期不写 ref，改在提交后同步；Back 事件总是异步到达，
-  // 读到的位置与原先一致。
-  useLayoutEffect(() => {
-    locationRef.current = { pathname, search };
-  }, [pathname, search]);
 
   useEffect(() => {
     if (
@@ -168,7 +159,11 @@ export function AndroidBackNavigator() {
       if (dismissTopmostPopup(document)) return;
       if (dispatchAndroidBackEvent(window)) return;
 
-      const location = locationRef.current;
+      // 懒路由加载期间 React Router 会把 location 提交延后到 transition，
+      // 而 pushState 已经同步更新浏览器地址与 history.state。若这里读 React
+      // location 的旧值，进入二级页后的首次 Back 会把旧根路由误判成当前页并
+      // 退回系统桌面。浏览器 location 与本次返回决策读取的历史状态始终保持同步。
+      const location = window.location;
       if (isAndroidHomeTabRoot(location.pathname, location.search)) {
         // 根路由上没有浮层可关：回到系统桌面而不是回退到上一个页签。
         // 失败时保持安静 —— 此时这次 Back 只是没有效果。
